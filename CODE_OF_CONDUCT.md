@@ -9,7 +9,7 @@ We as members, contributors, and leaders of **LidPush** pledge to make participa
 Examples of behavior that contributes to a positive environment:
 - Using welcoming and inclusive language
 - Being respectful of differing viewpoints
-- Accepting constructive criticism
+- Accepting constructive criticism 
 - Focusing on what's best for the community
 
 Examples of unacceptable behavior:
