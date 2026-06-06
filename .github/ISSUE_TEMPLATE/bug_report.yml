@@ -1,0 +1,45 @@
+name: 🐛 Bug Report
+description: Report something not working
+title: "[BUG]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for reporting! Please fill this out."
+  
+  - type: input
+    attributes:
+      label: Windows Version
+      placeholder: e.g., Windows 11 22H2
+    validations:
+      required: true
+  
+  - type: input
+    attributes:
+      label: LidPush Version
+      placeholder: e.g., v1.1.0
+    validations:
+      required: true
+  
+  - type: textarea
+    attributes:
+      label: What happened?
+      placeholder: Describe the issue...
+    validations:
+      required: true
+  
+  - type: textarea
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open LidPush
+        2. Select a folder
+        3. Click Push
+        4. Error appears
+    validations:
+      required: true
+  
+  - type: textarea
+    attributes:
+      label: Logs (optional)
+      render: shell
