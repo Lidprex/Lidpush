@@ -1,0 +1,194 @@
+// Internal API client — talks to Axum server on random localhost port
+
+import { invoke } from "@tauri-apps/api/core";
+let pendingOAuthRequest: Promise<any> | null = null;
+let _port: number | null = null;
+let _secret: string | null = null;
+
+async function getConfig() {
+  if (!_port) {
+    _port = await invoke<number>("get_server_port");
+    _secret = await invoke<string>("get_app_secret");
+  }
+  return { port: _port, secret: _secret! };
+}
+
+async function api<T = unknown>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const { port, secret } = await getConfig();
+  const url = `http://127.0.0.1:${port}${path}`;
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      "x-lidpush-secret": secret,
+      ...options.headers,
+    },
+  });
+  const data = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok && typeof (data as PushResult).success !== "boolean") {
+    throw new Error((data as { error?: string }).error ?? "Request failed");
+  }
+  return data as T;
+}
+
+
+export const API = {
+  getOAuthUrl: () => {
+    if (pendingOAuthRequest) {
+      console.log("OAuth request already in progress, returning existing promise");
+      return pendingOAuthRequest;
+    }
+    pendingOAuthRequest = api<{ url: string; message: string }>("/auth/url");
+    pendingOAuthRequest.finally(() => {
+      pendingOAuthRequest = null;
+    });
+    return pendingOAuthRequest;
+  },
+  
+  getAuthStatus: () =>
+    api<{ authenticated: boolean; user: GitHubUser | null }>("/auth/status"),
+    
+  logout: () => api("/auth/logout", { method: "POST" }),
+
+  listRepos: (params?: {
+    org?: string;
+    page?: number;
+    per_page?: number;
+    visibility?: string;
+    affiliation?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params) {
+      if (params.org) q.set("org", params.org);
+      if (params.page) q.set("page", String(params.page));
+      if (params.per_page) q.set("per_page", String(params.per_page));
+      if (params.visibility) q.set("visibility", params.visibility);
+      if (params.affiliation) q.set("affiliation", params.affiliation);
+    }
+    const qs = q.toString();
+    return api<{ repos: Repo[] }>(`/github/repos${qs ? "?" + qs : ""}`);
+  },
+  
+  listOrgs: () => api<{ orgs: GitHubOrg[] }>("/github/orgs"),
+  
+  getRepo: (full_name: string) =>
+    api<Repo>(`/github/repo?full_name=${encodeURIComponent(full_name)}`),
+
+  pushProject: (payload: PushPayload, signal?: AbortSignal) =>
+    api<PushResult>("/push/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+    
+  cancelPush: async (repo_full_name: string) => {
+    const { secret } = await getConfig();
+    return api<any>("/push/cancel", {
+      method: "POST",
+      body: JSON.stringify({ repo_full_name, secret }),
+    });
+  },
+  
+  scanProject: async (local_path: string) => {
+    const { secret } = await getConfig();
+    return api<ScanResult>("/push/scan", {
+      method: "POST",
+      body: JSON.stringify({ local_path, secret }),
+    });
+  },
+  
+  getPushHistory: () => api<{ history: PushRecord[] }>("/push/history"),
+};
+
+// ── Types ──────────────────────────────────────────────────────────
+export interface GitHubOrg {
+  id: number;
+  login: string;
+  avatar_url: string;
+  description: string | null;
+}
+
+export interface GitHubUser {
+  id: number;
+  login: string;
+  name: string | null;
+  avatar_url: string;
+  email: string | null;
+}
+
+export interface Repo {
+  id: number;
+  name: string;
+  full_name: string;
+  description: string | null;
+  private: boolean;
+  html_url: string;
+  updated_at: string;
+  language: string | null;
+  stargazers_count: number;
+  default_branch: string;
+}
+
+export interface PushPayload {
+  secret?: string;
+  repo_full_name: string;
+  local_path: string;
+  commit_message?: string;
+  clean_before_push: boolean;
+  is_private?: boolean;
+  force_push?: boolean;
+  preview_secrets?: number;
+  preview_lines_of_code?: number;
+  preview_total_size_mb?: number;
+  preview_clean_size_mb?: number;
+}
+
+export interface PushResult {
+  success: boolean;
+  files_pushed: number;
+  files_cleaned: number;
+  secrets_blocked: number;
+  total_size_mb: number;
+  clean_size_mb: number;
+  lines_of_code: number;
+  commit_sha: string | null;
+  error: string | null;
+}
+
+export interface ScanResult {
+  total_files: number;
+  clean_files: number;
+  total_size_mb: number;
+  clean_size_mb: number;
+  skipped_dirs: number;
+  skipped_files: number;
+  secrets_found: number;
+  lines_of_code: number;
+}
+
+export interface PushRecord {
+  id: number;
+  repo_name: string;
+  repo_url: string;
+  is_private: boolean;
+  files_pushed: number;
+  files_cleaned: number;
+  secrets_blocked: number;
+  total_size_mb: number;
+  clean_size_mb: number;
+  lines_of_code: number;
+  created_at: string;
+}
+
+export function isForcePushError(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return lower.includes("force push required")
+    || lower.includes("forcerequired")
+    || lower.includes("waiting for user confirmation")
+    || lower.includes("notfastforward")
+    || lower.includes("408");
+}

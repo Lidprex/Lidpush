@@ -1,0 +1,3063 @@
+import { useState, useEffect, useCallback, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import appIcon from "./icon.png";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as shellOpen } from '@tauri-apps/plugin-shell';
+import { API, GitHubUser, Repo, PushResult, PushRecord } from "./lib/api";
+import { notify } from "./lib/notify";
+import { t, Lang, LANG_NAMES } from "./i18n";
+import {
+  Github, Upload, RefreshCw, Search, ChevronRight,
+  Star, Lock, Unlock, Clock, FileCode, Shield,
+  Trash2, FolderOpen, Settings, LogOut, X, Minus,
+  Square, Check, AlertCircle, Globe, Zap, History,
+  HelpCircle,
+} from "lucide-react";
+
+interface PushProgressState {
+  percent: number;
+  message: string;
+  phase: string;
+}
+
+function isForcePushError(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return lower.includes("force push required")
+    || lower.includes("notfastforward")
+    || lower.includes("non-fast-forward")
+    || lower.includes("failed to push some refs")
+    || lower.includes("reference (4)")
+    || lower.includes("contains commits that are not present locally");
+}
+
+function formatPushLog(phase: string, message: string): string {
+  const labels: Record<string, string> = {
+    cleaning: "Cleaning",
+    copying: "Copying",
+    git: "Git",
+    pushing: "Uploading",
+    preparing: "Preparing",
+  };
+  return `${labels[phase] ?? phase}: ${message}`;
+}
+
+function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
+  lang: Lang;
+  onLangChange: (l: Lang) => void;
+  user: GitHubUser | null;
+  onLogout: () => void;
+  t: (k: string) => string;
+  onShowHelp: () => void;
+}) {
+  const [showLang, setShowLang] = useState(false);
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+
+  return (
+    <div
+      data-tauri-drag-region
+      style={{
+        height: 40,
+        background: "var(--titlebar)",
+        display: "flex",
+        alignItems: "center",
+        padding: "0 0 0 12px",
+        gap: 8,
+        flexShrink: 0,
+        position: "relative",
+      }}
+    >
+   <div style={{
+        position: "absolute",
+        bottom: 0,
+        left: 0,
+        right: 0,
+        height: "1px", 
+        background: "linear-gradient(to right, #00cec9, #6c5ce7, transparent)",
+        boxShadow: "0 1px 8px rgba(0, 206, 201, 0.3)", 
+        pointerEvents: "none" 
+      }} />
+      <div style={{ display: "flex", alignItems: "center", gap: 6, pointerEvents: "none" }}>
+        <img src={appIcon} alt="LidPush Logo" width="16" height="16" style={{ objectFit: "contain" }} />
+        <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.2px", color: "var(--text)" }}>
+          LidPush
+        </span>
+        <span style={{ fontSize: 11, color: "var(--accent)", fontFamily: "'Geist Mono'", fontWeight: 700, letterSpacing: "0.5px", textTransform: "uppercase" }}>
+          v1.1.0
+        </span>
+      </div>
+
+      <div data-tauri-drag-region style={{ flex: 1, height: "100%" }} />
+      <div style={{ display: "flex", alignItems: "center", gap: 8, height: "100%" }}>
+        {user && (
+          <button
+            onClick={onShowHelp}
+            title={tr("help_button_title")}
+            style={{
+              background: "transparent",
+              border: "none",
+              borderRadius: 6,
+              width: 28,
+              height: 28,
+              color: "var(--text2)",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 0,
+              transition: "all 0.15s",
+            }}
+            onMouseEnter={e => {
+              (e.currentTarget as HTMLElement).style.background = "var(--surface2)";
+              (e.currentTarget as HTMLElement).style.color = "var(--accent)";
+            }}
+            onMouseLeave={e => {
+              (e.currentTarget as HTMLElement).style.background = "transparent";
+              (e.currentTarget as HTMLElement).style.color = "var(--text2)";
+            }}
+          >
+            <HelpCircle size={14} />
+          </button>
+        )}
+
+        <div style={{ position: "relative" }}>
+          <button
+            onClick={() => setShowLang(!showLang)}
+            title={tr("language")}
+            style={{
+              background: "transparent",
+              border: "none",
+              borderRadius: 6,
+              width: 28,
+              height: 28,
+              color: "var(--text2)",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 0,
+              transition: "all 0.15s",
+            }}
+            onMouseEnter={e => {
+              (e.currentTarget as HTMLElement).style.background = "var(--surface2)";
+              (e.currentTarget as HTMLElement).style.color = "var(--accent)";
+            }}
+            onMouseLeave={e => {
+              (e.currentTarget as HTMLElement).style.background = "transparent";
+              (e.currentTarget as HTMLElement).style.color = "var(--text2)";
+            }}
+          >
+            <Globe size={14} />
+          </button>
+          {showLang && (
+            <div style={{
+              position: "absolute", top: "calc(100% + 6px)", right: 0,
+              background: "var(--surface)", border: "1px solid var(--border2)",
+              borderRadius: 8, overflow: "hidden", zIndex: 100, minWidth: 120,
+              boxShadow: "0 10px 25px rgba(0,0,0,0.4)",
+            }}>
+              {Object.entries(LANG_NAMES).map(([code, name]) => (
+                <button
+                  key={code}
+                  onClick={() => { onLangChange(code as Lang); setShowLang(false); }}
+                  style={{
+                    display: "block", width: "100%", padding: "10px 14px",
+                    background: lang === code ? "var(--surface2)" : "transparent",
+                    border: "none", color: lang === code ? "var(--accent)" : "var(--text2)",
+                    cursor: "pointer", textAlign: "left", fontSize: 12,
+                    fontFamily: "inherit",
+                    transition: "all 0.1s",
+                  }}
+                  onMouseEnter={e => {
+                    if (lang !== code) (e.currentTarget as HTMLElement).style.background = "var(--surface2)";
+                  }}
+                  onMouseLeave={e => {
+                    if (lang !== code) (e.currentTarget as HTMLElement).style.background = "transparent";
+                  }}
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {user && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <img src={user.avatar_url} alt="" width={22} height={22}
+              style={{ borderRadius: "50%", border: "1px solid var(--border2)" }} />
+            <span style={{ fontSize: 11, color: "var(--text2)" }}>{user.login}</span>
+            <button
+              onClick={() => setShowLogoutConfirm(true)}
+              title={tr("sign_out")}
+              style={{
+                background: "none", border: "none", cursor: "pointer",
+                color: "var(--text3)", padding: 2, display: "flex",
+              }}
+            >
+              <LogOut size={12} />
+            </button>
+          </div>
+        )}
+
+        <div style={{ display: "flex", height: "100%", alignSelf: "stretch" }}>
+          {[
+            { id: "minimize", icon: <Minus size={12} strokeWidth={1.5} />, cmd: "minimize" },
+            { id: "maximize", icon: <Square size={11} strokeWidth={1.5} />, cmd: "maximize" },
+            { id: "close",    icon: <X size={13} strokeWidth={1.5} />,    cmd: "close", danger: true },
+          ].map(btn => (
+            <button
+              key={btn.id}
+              onClick={async () => {
+                const win = getCurrentWindow();
+                if (btn.cmd === "minimize") win.minimize();
+                else if (btn.cmd === "maximize") win.toggleMaximize();
+                else win.close();
+              }}
+              style={{
+                width: 40, height: "100%", borderRadius: 0,
+                background: "transparent",
+                border: "none",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                cursor: "pointer",
+                color: "var(--text2)",
+                transition: "background-color 0.08s, color 0.08s",
+              }}
+              onMouseEnter={e => {
+                (e.currentTarget as HTMLElement).style.background =
+                  btn.danger ? "#e81123" : "rgba(255,255,255,0.06)";
+                (e.currentTarget as HTMLElement).style.color =
+                  btn.danger ? "#ffffff" : "var(--text)";
+              }}
+              onMouseLeave={e => {
+                (e.currentTarget as HTMLElement).style.background = "transparent";
+                (e.currentTarget as HTMLElement).style.color = "var(--text2)";
+              }}
+            >
+              {btn.icon}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {showLogoutConfirm && (
+        <div
+          onClick={() => setShowLogoutConfirm(false)}
+          style={{
+            position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)",
+            display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="fade-in"
+            style={{
+              background: "var(--surface)",
+              border: "1px solid var(--border2)",
+              borderRadius: "var(--radius-lg)",
+              padding: "28px 32px",
+              width: 360,
+            }}
+          >
+            <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, color: "var(--text)" }}>
+              {tr("logout_confirm_title")}
+            </h2>
+            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24, lineHeight: 1.4 }}>
+              {tr("logout_confirm_msg")}
+            </p>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                onClick={() => setShowLogoutConfirm(false)}
+                style={{ ...btnStyle("secondary"), flex: 1, padding: "10px 0", fontFamily: "inherit", fontSize: 12 }}
+              >
+                {tr("logout_cancel_btn")}
+              </button>
+              <button
+                onClick={() => {
+                  setShowLogoutConfirm(false);
+                  onLogout();
+                }}
+                style={{
+                  ...btnStyle("primary"),
+                  background: "var(--red)",
+                  borderColor: "var(--red)",
+                  color: "#fff",
+                  flex: 1,
+                  padding: "10px 0",
+                  fontFamily: "inherit",
+                  fontSize: 12,
+                }}
+                onMouseEnter={e => {
+                  e.currentTarget.style.background = "#ff7675";
+                  e.currentTarget.style.borderColor = "#ff7675";
+                }}
+                onMouseLeave={e => {
+                  e.currentTarget.style.background = "var(--red)";
+                  e.currentTarget.style.borderColor = "var(--red)";
+                }}
+              >
+                {tr("logout_confirm_btn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void; tr: (k: string) => string }) {
+  const [loading, setLoading] = useState(false);
+  const [success, setSuccess] = useState(false);
+  const [successUser, setSuccessUser] = useState<GitHubUser | null>(null);
+  const signInInProgressRef = useRef(false);
+
+  const handleSignIn = async () => {
+    if (signInInProgressRef.current) return;
+    signInInProgressRef.current = true;
+    setLoading(true);
+    try {
+        const result = await API.getOAuthUrl();
+        if (result?.url) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            await shellOpen(result.url);
+        }
+      const interval = setInterval(async () => {
+        const status = await API.getAuthStatus();
+        if (status.authenticated) {
+          clearInterval(interval);
+          setSuccessUser(status.user);
+          setSuccess(true);
+          setLoading(false);
+          signInInProgressRef.current = false;
+        }
+      }, 500);
+      setTimeout(() => {
+        clearInterval(interval);
+        setLoading(false);
+        signInInProgressRef.current = false;
+      }, 120000);
+    } catch (e) {
+      console.error(e);
+      setLoading(false);
+      signInInProgressRef.current = false;
+    }
+    
+  };
+
+  if (success) {
+    return (
+      <div style={{
+        flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+        background: "var(--bg)",
+      }}>
+        <div className="fade-in" style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border2)",
+          borderRadius: var_("--radius-lg"),
+          padding: "48px 40px",
+          textAlign: "center",
+          width: 350,
+          boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 20,
+        }}>
+          <div style={{ position: "relative", width: 80, height: 80, display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div className="pulse" style={{
+              position: "absolute",
+              inset: 0,
+              borderRadius: "50%",
+              border: "2px solid var(--green)",
+              opacity: 0.8,
+            }} />
+            {successUser?.avatar_url ? (
+              <div style={{ position: "relative" }}>
+                <img
+                  src={successUser.avatar_url}
+                  alt=""
+                  width={68}
+                  height={68}
+                  style={{ borderRadius: "50%", border: "2.5px solid var(--green)" }}
+                />
+                <div style={{
+                  position: "absolute",
+                  bottom: -2,
+                  right: -2,
+                  background: "var(--green)",
+                  borderRadius: "50%",
+                  width: 22,
+                  height: 22,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  border: "2px solid var(--surface)",
+                }}>
+                  <Check size={12} color="#fff" strokeWidth={3} />
+                </div>
+              </div>
+            ) : (
+              <div style={{
+                background: "rgba(0,184,148,0.15)",
+                width: 60,
+                height: 60,
+                borderRadius: "50%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}>
+                <Check size={28} color="var(--green)" strokeWidth={2.5} />
+              </div>
+            )}
+          </div>
+
+          <div>
+            <h1 style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.5px", marginBottom: 6, color: "var(--green)" }}>
+              {tr("login_success")}
+            </h1>
+            <p style={{ fontSize: 13, fontWeight: 600, color: "var(--text)", marginBottom: 8 }}>
+              {successUser?.name || successUser?.login}
+            </p>
+            <p style={{ fontSize: 11, color: "var(--text2)", lineHeight: 1.4 }}>
+              {tr("login_desc")}
+            </p>
+          </div>
+
+          <button
+            onClick={() => onAuth(successUser)}
+            style={{
+              width: "100%",
+              padding: "12px 0",
+              background: "var(--accent)",
+              border: "none",
+              borderRadius: "var(--radius)",
+              color: "#fff",
+              fontFamily: "inherit",
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 8,
+              transition: "all 0.2s",
+              boxShadow: "0 4px 12px rgba(108,92,231,0.25)",
+            }}
+            onMouseEnter={e => {
+              (e.currentTarget as HTMLElement).style.filter = "brightness(1.1)";
+            }}
+            onMouseLeave={e => {
+              (e.currentTarget as HTMLElement).style.filter = "brightness(1.0)";
+            }}
+          >
+            {tr("continue_button")}
+            <ChevronRight size={14} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{
+      flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+      background: "var(--bg)",
+    }}>
+      <div className="fade-in" style={{
+        background: "var(--surface)",
+        border: "1px solid var(--border2)",
+        borderRadius: var_("--radius-lg"),
+        padding: "48px 40px",
+        textAlign: "center",
+        width: 340,
+      }}>
+        {/* Logo */}
+        <div style={{ marginBottom: 24 }}>
+          <img src={appIcon} alt="LidPush Logo" width="56" height="56" style={{ margin: "0 auto 12px", objectFit: "contain", display: "block" }} />
+          <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.5px", marginBottom: 4 }}>
+            LidPush
+          </h1>
+          <p style={{ fontSize: 12, color: "var(--text2)" }}>
+            {tr("tagline")}
+          </p>
+        </div>
+
+        <button
+          onClick={handleSignIn}
+          disabled={loading}
+          style={{
+            width: "100%",
+            padding: "12px 0",
+            background: loading ? "var(--surface2)" : "var(--accent)",
+            border: "none",
+            borderRadius: "var(--radius)",
+            color: "#fff",
+            fontFamily: "inherit",
+            fontSize: 13,
+            fontWeight: 600,
+            cursor: loading ? "not-allowed" : "pointer",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            transition: "all 0.2s",
+          }}
+        >
+          {loading ? (
+            <><RefreshCw size={14} className="spinner" /> Waiting for browser...</>
+          ) : (
+            <><Github size={14} /> {tr("sign_in")}</>
+          )}
+        </button>
+
+        <p style={{ marginTop: 16, fontSize: 11, color: "var(--text3)" }}>
+          {tr("built_by")}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function Sidebar({
+  repos, loading, selected, onSelect, tr,
+  user, orgs, currentWorkspace, onWorkspaceChange,
+  visibilityFilter, setVisibilityFilter,
+  sourceFilter, setSourceFilter,
+  repoPage, hasMoreRepos, loadingMore, onLoadMore,
+}: {
+  repos: Repo[];
+  loading: boolean;
+  selected: Repo | null;
+  onSelect: (r: Repo) => void;
+  tr: (k: string) => string;
+  user: GitHubUser | null;
+  orgs: any[];
+  currentWorkspace: { type: "personal" | "org"; login: string; avatar_url?: string } | null;
+  onWorkspaceChange: (ws: { type: "personal" | "org"; login: string; avatar_url?: string }) => void;
+  visibilityFilter: "all" | "public" | "private";
+  setVisibilityFilter: (v: "all" | "public" | "private") => void;
+  sourceFilter: "all" | "owner" | "contributor";
+  setSourceFilter: (s: "all" | "owner" | "contributor") => void;
+  repoPage: number;
+  hasMoreRepos: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [showWorkspaceDropdown, setShowWorkspaceDropdown] = useState(false);
+
+  const filtered = repos.filter(r =>
+    r.name.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const activeName = currentWorkspace
+    ? (currentWorkspace.type === "personal" ? (user?.name || user?.login) : currentWorkspace.login)
+    : "";
+  const activeAvatar = currentWorkspace?.avatar_url || user?.avatar_url;
+
+  return (
+    <div style={{
+      width: 260,
+      flexShrink: 0,
+      background: "linear-gradient(to bottom, rgba(4, 4, 14, 0.8), rgba(8, 8, 22, 0.4) 100%)",
+      borderRight: "1px solid var(--border)",
+      display: "flex",
+      flexDirection: "column",
+      overflow: "hidden",
+    }}>
+      {currentWorkspace && (
+        <div style={{ position: "relative", padding: "12px 12px 4px 12px" }}>
+          <button
+            onClick={() => setShowWorkspaceDropdown(!showWorkspaceDropdown)}
+            style={{
+              width: "100%",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "8px 10px",
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              color: "var(--text)",
+              cursor: "pointer",
+              textAlign: "left",
+              transition: "all 0.15s",
+            }}
+            onMouseEnter={e => e.currentTarget.style.background = "var(--surface3)"}
+            onMouseLeave={e => e.currentTarget.style.background = "var(--surface2)"}
+          >
+            {activeAvatar && (
+              <img src={activeAvatar} alt="" width={18} height={18} style={{ borderRadius: currentWorkspace.type === "personal" ? "50%" : "20%" }} />
+            )}
+            <span style={{ fontSize: 11, fontWeight: 700, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {activeName}
+            </span>
+            <ChevronRight size={12} style={{ transform: showWorkspaceDropdown ? "rotate(90deg)" : "rotate(0deg)", transition: "transform 0.15s" }} />
+          </button>
+
+          {showWorkspaceDropdown && (
+            <div style={{
+              position: "absolute",
+              top: "100%", left: 12, right: 12,
+              background: "var(--surface)",
+              border: "1px solid var(--border2)",
+              borderRadius: 8,
+              boxShadow: "0 10px 25px rgba(0,0,0,0.5)",
+              zIndex: 150,
+              maxHeight: 200,
+              overflowY: "auto",
+              marginTop: 4,
+            }}>
+              {user && (
+                <button
+                  onClick={() => {
+                    onWorkspaceChange({ type: "personal", login: user.login, avatar_url: user.avatar_url });
+                    setShowWorkspaceDropdown(false);
+                  }}
+                  style={{
+                    width: "100%", display: "flex", alignItems: "center", gap: 8, padding: "8px 12px",
+                    background: currentWorkspace.type === "personal" ? "var(--surface3)" : "transparent",
+                    border: "none", color: currentWorkspace.type === "personal" ? "var(--accent)" : "var(--text2)",
+                    cursor: "pointer", textAlign: "left", fontSize: 11, fontWeight: 600, transition: "all 0.1s",
+                  }}
+                  onMouseEnter={e => e.currentTarget.style.background = "var(--surface2)"}
+                  onMouseLeave={e => e.currentTarget.style.background = currentWorkspace.type === "personal" ? "var(--surface3)" : "transparent"}
+                >
+                  <img src={user.avatar_url} alt="" width={14} height={14} style={{ borderRadius: "50%" }} />
+                  <span style={{ flex: 1 }}>{user.name || user.login} (Personal)</span>
+                </button>
+              )}
+
+              {orgs.map(org => (
+                <button
+                  key={org.id}
+                  onClick={() => {
+                    onWorkspaceChange({ type: "org", login: org.login, avatar_url: org.avatar_url });
+                    setShowWorkspaceDropdown(false);
+                  }}
+                  style={{
+                    width: "100%", display: "flex", alignItems: "center", gap: 8, padding: "8px 12px",
+                    background: currentWorkspace.type === "org" && currentWorkspace.login === org.login ? "var(--surface3)" : "transparent",
+                    border: "none", color: currentWorkspace.type === "org" && currentWorkspace.login === org.login ? "var(--accent)" : "var(--text2)",
+                    cursor: "pointer", textAlign: "left", fontSize: 11, fontWeight: 600, transition: "all 0.1s",
+                  }}
+                  onMouseEnter={e => e.currentTarget.style.background = "var(--surface2)"}
+                  onMouseLeave={e => e.currentTarget.style.background = currentWorkspace.type === "org" && currentWorkspace.login === org.login ? "var(--surface3)" : "transparent"}
+                >
+                  <img src={org.avatar_url} alt="" width={14} height={14} style={{ borderRadius: "20%" }} />
+                  <span style={{ flex: 1 }}>{org.login}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={{ padding: "8px 12px 4px 12px" }}>
+        <div style={{
+          background: "var(--surface2)",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius)",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "6px 10px",
+        }}>
+          <Search size={12} color="var(--text3)" />
+          <input
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder={tr("search_repos")}
+            style={{
+              background: "none", border: "none", outline: "none",
+              color: "var(--text)", fontSize: 12, width: "100%",
+              fontFamily: "inherit",
+            }}
+          />
+        </div>
+      </div>
+
+      <div style={{
+        padding: "10px 12px 12px 12px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        borderBottom: "1px solid var(--border)",
+        background: "rgba(10,10,26,0.2)",
+        position: "relative",
+      }}>
+        <div style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          height: 1,
+          background: "linear-gradient(to right, rgba(108, 92, 231, 0.3), rgba(108, 92, 231, 0.1), transparent)",
+          pointerEvents: "none",
+        }} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <span style={{ fontSize: 9, color: "var(--text2)", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+            {tr("filter_visibility")}
+          </span>
+          <div style={{
+            display: "flex",
+            background: "var(--surface)",
+            padding: 2,
+            borderRadius: 6,
+            border: "1px solid var(--border)",
+          }}>
+            {(["all", "public", "private"] as const).map(vis => (
+              <button
+                key={vis}
+                onClick={() => setVisibilityFilter(vis)}
+                style={{
+                  flex: 1,
+                  background: visibilityFilter === vis ? "var(--surface3)" : "transparent",
+                  border: "none",
+                  borderRadius: 4,
+                  padding: "4px 0",
+                  fontSize: 9,
+                  fontWeight: 600,
+                  color: visibilityFilter === vis ? "var(--accent)" : "var(--text2)",
+                  cursor: "pointer",
+                  transition: "all 0.2s ease",
+                  textAlign: "center",
+                  boxShadow: visibilityFilter === vis ? "0 1px 3px rgba(0,0,0,0.3)" : "none",
+                }}
+              >
+                {vis === "all" ? tr("filter_all") : vis === "public" ? tr("filter_public") : tr("filter_private")}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {currentWorkspace?.type === "personal" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 9, color: "var(--text2)", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+              {tr("filter_source")}
+            </span>
+            <div style={{
+              display: "flex",
+              background: "var(--surface)",
+              padding: 2,
+              borderRadius: 6,
+              border: "1px solid var(--border)",
+            }}>
+              {(["all", "owner", "contributor"] as const).map(src => (
+                <button
+                  key={src}
+                  onClick={() => setSourceFilter(src)}
+                  style={{
+                    flex: 1,
+                    background: sourceFilter === src ? "var(--surface3)" : "transparent",
+                    border: "none",
+                    borderRadius: 4,
+                    padding: "4px 0",
+                    fontSize: 9,
+                    fontWeight: 600,
+                    color: sourceFilter === src ? "var(--accent)" : "var(--text2)",
+                    cursor: "pointer",
+                    transition: "all 0.2s ease",
+                    textAlign: "center",
+                    boxShadow: sourceFilter === src ? "0 1px 3px rgba(0,0,0,0.3)" : "none",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {src === "all" ? tr("filter_all") : src === "owner" ? tr("filter_my_repos") : tr("filter_my_contributions")}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
+        {loading && repoPage === 1 ? (
+          Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="skeleton" style={{ height: 56, marginBottom: 4 }} />
+          ))
+        ) : (
+          <>
+            {filtered.map(repo => (
+              <button
+                key={repo.id}
+                onClick={() => onSelect(repo)}
+                style={{
+                  width: "100%",
+                  padding: "6px 10px",
+                  background: selected?.id === repo.id ? "var(--surface3)" : "transparent",
+                  border: "1px solid",
+                  borderColor: selected?.id === repo.id ? "var(--accent)" : "transparent",
+                  borderRadius: "var(--radius)",
+                  marginBottom: 2,
+                  cursor: "pointer",
+                  textAlign: "left",
+                  transition: "all 0.1s",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                }}
+                onMouseEnter={e => {
+                  if (selected?.id !== repo.id)
+                    (e.currentTarget as HTMLElement).style.background = "var(--surface2)";
+                }}
+                onMouseLeave={e => {
+                  if (selected?.id !== repo.id)
+                    (e.currentTarget as HTMLElement).style.background = "transparent";
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {repo.private
+                    ? <Lock size={10} color="var(--yellow)" />
+                    : <Globe size={10} color="var(--accent3)" />
+                  }
+                  <span style={{
+                    fontSize: 11, fontWeight: 600,
+                    color: selected?.id === repo.id ? "var(--text)" : "var(--text)",
+                    overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+                    flex: 1,
+                  }}>
+                    {repo.name}
+                  </span>
+                  {repo.language && (
+                    <span style={{
+                      fontSize: 8, color: "var(--text3)",
+                      background: "var(--surface2)",
+                      padding: "1px 4px", borderRadius: 3,
+                    }}>
+                      {repo.language}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, paddingLeft: 17 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)", display: "flex", alignItems: "center", gap: 3 }}>
+                    <Star size={8} />
+                    {repo.stargazers_count}
+                  </span>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>
+                    {new Date(repo.updated_at).toLocaleDateString()}
+                  </span>
+                </div>
+              </button>
+            ))}
+
+            {hasMoreRepos && (
+              <button
+                onClick={onLoadMore}
+                disabled={loadingMore}
+                style={{
+                  width: "100%",
+                  padding: "8px 0",
+                  marginTop: 6,
+                  marginBottom: 12,
+                  background: "var(--surface2)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius)",
+                  color: "var(--accent)",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 6,
+                  transition: "all 0.15s",
+                }}
+                onMouseEnter={e => e.currentTarget.style.background = "var(--surface3)"}
+                onMouseLeave={e => e.currentTarget.style.background = "var(--surface2)"}
+              >
+                {loadingMore ? (
+                  <>
+                    <RefreshCw size={10} className="spinner" />
+                    {tr("loading_more")}
+                  </>
+                ) : (
+                  tr("load_more")
+                )}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+      <div style={{
+        padding: "12px 14px",
+        borderTop: "1px solid var(--border)",
+        background: "rgba(4, 4, 14, 0.6)",
+        backdropFilter: "blur(10px)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+      }}>
+        <div style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border)",
+          borderRadius: 8,
+          padding: "8px 10px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 8, color: "var(--text3)", textTransform: "uppercase", fontWeight: 700, letterSpacing: "0.5px" }}>
+              {tr("brand_developer")}
+            </span>
+            <a href="https://lidprex-labs.onrender.com/" target="_blank" rel="noopener noreferrer" style={{
+              display: "flex", alignItems: "center", gap: 5, textDecoration: "none", color: "var(--text2)",
+              fontSize: 9, fontWeight: 600, transition: "all 0.2s ease"
+            }}
+               onMouseEnter={e => {
+                 e.currentTarget.style.color = "var(--accent)";
+                 e.currentTarget.style.transform = "translateX(-2px)";
+               }}
+               onMouseLeave={e => {
+                 e.currentTarget.style.color = "var(--text2)";
+                 e.currentTarget.style.transform = "translateX(0)";
+               }}>
+              <img src="https://res.cloudinary.com/ddqedxovk/image/upload/v1776956724/y9w3tnv3wdytxjrrtc1r.png" alt="" width="12" height="12" style={{ objectFit: "contain" }} />
+              <span style={{ fontFamily: "inherit" }}>Lidprex Labs</span>
+            </a>
+          </div>
+          <div style={{ height: 1, background: "var(--border)", opacity: 0.5 }} />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 8, color: "var(--text3)", textTransform: "uppercase", fontWeight: 700, letterSpacing: "0.5px" }}>
+              {tr("brand_parent")}
+            </span>
+            <a href="https://lidprex.onrender.com/" target="_blank" rel="noopener noreferrer" style={{
+              display: "flex", alignItems: "center", gap: 5, textDecoration: "none", color: "var(--text2)",
+              fontSize: 9, fontWeight: 600, transition: "all 0.2s ease"
+            }}
+               onMouseEnter={e => {
+                 e.currentTarget.style.color = "var(--accent)";
+                 e.currentTarget.style.transform = "translateX(-2px)";
+               }}
+               onMouseLeave={e => {
+                 e.currentTarget.style.color = "var(--text2)";
+                 e.currentTarget.style.transform = "translateX(0)";
+               }}>
+              <img src="https://res.cloudinary.com/ddqedxovk/image/upload/v1770444627/ps7rarze9uotqqwasjbx.png" alt="" width="12" height="12" style={{ objectFit: "contain" }} />
+              <span style={{ fontFamily: "inherit" }}>Lidprex</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PushProgressModal({
+  repo, pushing, result, logs, onCancel, onClose, onOpenRepo, tr
+}: {
+  repo: Repo;
+  pushing: boolean;
+  result: PushResult | null;
+  logs: string[];
+  onCancel: () => void;
+  onClose: () => void;
+  onOpenRepo: () => void;
+  tr: (k: string) => string;
+}) {
+  const logsEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (logsEndRef.current) {
+      logsEndRef.current.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [logs]);
+
+  const progress = result 
+    ? ((result.files_pushed / Math.max(result.files_pushed + (result.files_cleaned || 0), 1)) * 100)
+    : 0;
+
+  if (result && !pushing) {
+    return (
+      <div
+        onClick={onClose}
+        style={{
+          position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+          display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
+          backdropFilter: "blur(8px)",
+        }}
+      >
+        <div
+          onClick={e => e.stopPropagation()}
+          className="fade-in"
+          style={{
+            background: "var(--surface)",
+            border: `1px solid ${result.success ? "rgba(0,184,148,0.3)" : "rgba(225,112,85,0.3)"}`,
+            borderRadius: "var(--radius-lg)",
+            padding: "24px 28px",
+            width: 420,
+            maxHeight: "85vh",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            boxShadow: `0 20px 40px ${result.success ? "rgba(0,184,148,0.15)" : "rgba(225,112,85,0.15)"}`,
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div style={{
+                width: 40, height: 40, borderRadius: "50%",
+                background: result.success ? "rgba(0,184,148,0.15)" : "rgba(225,112,85,0.15)",
+                display: "flex", alignItems: "center", justifyContent: "center",
+              }}>
+                {result.success ? (
+                  <Check size={18} color="var(--green)" strokeWidth={2.5} />
+                ) : (
+                  <AlertCircle size={18} color="var(--red)" strokeWidth={2} />
+                )}
+              </div>
+              <div>
+                <h3 style={{
+                  fontSize: 14, fontWeight: 700, margin: 0,
+                  color: result.success ? "var(--green)" : "var(--red)",
+                }}>
+                  {result.success ? tr("push_success") : tr("push_failed")}
+                </h3>
+                <p style={{ fontSize: 10, color: "var(--text2)", margin: "2px 0 0 0" }}>
+                  {repo.name}
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={onClose}
+              style={{
+                background: "none", border: "none", cursor: "pointer",
+                color: "var(--text3)", padding: 0, display: "flex",
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {result.success && (
+            <div style={{
+              display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8,
+              background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
+              border: "1px solid var(--border)",
+            }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <span style={{ fontSize: 9, color: "var(--text3)" }}>Files Pushed</span>
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)" }}>
+                  {result.files_pushed}
+                </span>
+              </div>
+              {result.files_cleaned > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>Cleaned</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent3)" }}>
+                    {result.files_cleaned}
+                  </span>
+                </div>
+              )}
+              {result.secrets_blocked > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>Secrets Blocked</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--yellow)" }}>
+                    {result.secrets_blocked}
+                  </span>
+                </div>
+              )}
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <span style={{ fontSize: 9, color: "var(--text3)" }}>Size Saved</span>
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--green)" }}>
+                  {(result.total_size_mb - result.clean_size_mb)}MB
+                </span>
+              </div>
+            </div>
+          )}
+
+          {!result.success && result.error && (
+            <div style={{
+              background: "rgba(225,112,85,0.08)", borderRadius: "var(--radius)", padding: 10,
+              border: "1px solid rgba(225,112,85,0.2)", color: "var(--red)", fontSize: 11,
+            }}>
+              {result.error}
+            </div>
+          )}
+
+          {/* Logs */}
+          <div style={{
+            flex: 1, overflowY: "auto",
+            background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
+            border: "1px solid var(--border)", fontSize: 10, fontFamily: "'Geist Mono'",
+            maxHeight: 200,
+          }}>
+            {logs.map((log, i) => (
+              <div key={i} style={{ marginBottom: 2, lineHeight: 1.4 }}>
+                <span style={{ color: getLogColor(log) }}>{log}</span>
+              </div>
+            ))}
+            <div ref={logsEndRef} />
+          </div>
+
+          <div style={{ display: "flex", gap: 8 }}>
+            {result.success && (
+              <button onClick={onOpenRepo} style={{ ...btnStyle("primary"), flex: 1, padding: "8px 0", fontSize: 11 }}>
+                <Github size={12} /> {tr("open_repo_github")}
+              </button>
+            )}
+            <button onClick={onClose} style={{ ...btnStyle("secondary"), flex: result.success ? 1 : undefined, width: !result.success ? "100%" : undefined, padding: "8px 16px", fontSize: 11 }}>
+              {tr("close")}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
+        backdropFilter: "blur(8px)",
+      }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        className="fade-in"
+        style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border2)",
+          borderRadius: "var(--radius-lg)",
+          padding: "24px 28px",
+          width: 500,
+          maxHeight: "90vh",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+          boxShadow: "0 20px 40px rgba(0,0,0,0.4)",
+          overflow: "hidden",
+        }}
+      >
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <RefreshCw size={14} className="spinner" color="var(--accent)" />
+            <h3 style={{ fontSize: 13, fontWeight: 700, margin: 0, color: "var(--accent)" }}>
+              {tr("pushing")} {repo.name}
+            </h3>
+          </div>
+          <p style={{ fontSize: 10, color: "var(--text2)", margin: 0, marginBottom: 2 }}>
+            {repo.html_url}
+          </p>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 10, color: "var(--text2)" }}>{tr("upload_progress")}</span>
+            <span style={{ fontSize: 10, fontWeight: 600, color: "var(--accent)", fontFamily: "'Geist Mono'" }}>
+              {Math.round(progress)}%
+            </span>
+          </div>
+          <div style={{
+            width: "100%", height: 8, background: "var(--surface2)",
+            borderRadius: "var(--radius)", overflow: "hidden", border: "1px solid var(--border)",
+            boxShadow: "inset 0 1px 3px rgba(0,0,0,0.2)",
+          }}>
+            <div style={{
+              height: "100%", background: "linear-gradient(90deg, var(--accent), var(--accent3))",
+              width: `${progress}%`, transition: "width 0.3s ease-out",
+              boxShadow: "0 0 10px rgba(108,92,231,0.6)",
+            }} />
+          </div>
+        </div>
+
+        <div style={{
+          background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
+          border: "1px solid var(--border)", fontSize: 10, fontFamily: "'Geist Mono'",
+          maxHeight: 80, overflowY: "auto",
+        }}>
+          <span style={{ color: "var(--text3)", fontSize: 9, fontWeight: 600 }}>CURRENT ACTIVITY:</span>
+          <div style={{
+            color: "var(--accent)", marginTop: 6, overflow: "hidden",
+            textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.6,
+          }}>
+            {logs.length === 0 ? (
+              <span style={{ color: "var(--text3)" }}>Preparing upload...</span>
+            ) : (
+              logs[logs.length - 1]
+            )}
+          </div>
+        </div>
+
+        {/* Logs */}
+        <div style={{
+          flex: 1, overflowY: "auto",
+          background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
+          border: "1px solid var(--border)", fontSize: 9, fontFamily: "'Geist Mono'",
+          maxHeight: 150,
+        }}>
+          {logs.length === 0 ? (
+            <span style={{ color: "var(--text3)" }}>Preparing upload...</span>
+          ) : (
+            logs.map((log, i) => (
+              <div key={i} style={{ marginBottom: 2, lineHeight: 1.4 }}>
+                <span style={{ color: getLogColor(log) }}>{log}</span>
+              </div>
+            ))
+          )}
+          <div ref={logsEndRef} />
+        </div>
+
+        <button
+          onClick={onCancel}
+          style={{
+            width: "100%", padding: "10px 0", fontSize: 12,
+            ...btnStyle("secondary"),
+            borderColor: "var(--red)", 
+            color: "var(--red)",
+            background: "rgba(225,112,85,0.06)",
+            fontFamily: "inherit",
+          }}
+          onMouseEnter={e => {
+            e.currentTarget.style.background = "rgba(225,112,85,0.15)";
+            e.currentTarget.style.borderColor = "var(--red)";
+          }}
+          onMouseLeave={e => {
+            e.currentTarget.style.background = "rgba(225,112,85,0.06)";
+            e.currentTarget.style.borderColor = "var(--red)";
+          }}
+        >
+          <X size={13} /> {tr("cancel_upload")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MainPanel({
+  repo, tr, onPushComplete, onPushLog, onShowHelp, logs 
+}: {
+  repo: Repo | null;
+  tr: (k: string) => string;
+  onPushComplete: (result: PushResult) => void;
+  onPushLog: (msg: string) => void;
+  onShowHelp: () => void;
+  logs: string[];
+}) {
+  const [localPath, setLocalPath] = useState("");
+  const [commitMsg, setCommitMsg] = useState("");
+  const [cleanBefore, setCleanBefore] = useState(true);
+  const [pushing, setPushing] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [showForceConfirm, setShowForceConfirm] = useState(false);
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+  const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
+  const [pushResult, setPushResult] = useState<PushResult | null>(null);
+  const [hasPushed, setHasPushed] = useState(false);
+  const [lastPushTime, setLastPushTime] = useState<Date | null>(null);
+  const [showConfirmAgain, setShowConfirmAgain] = useState(false);
+  const [isRePush, setIsRePush] = useState(false);
+  const pushAbortControllerRef = useRef<AbortController | null>(null);
+  const [isBrowsing, setIsBrowsing] = useState(false);
+
+
+  const [scanResult, setScanResult] = useState<any>(null);
+  const [scanLoading, setScanLoading] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  const [progressFiles, setProgressFiles] = useState<number>(0);
+  const [progressCurrentFile, setProgressCurrentFile] = useState<string>("");
+  const [pushProgress, setPushProgress] = useState<PushProgressState>({ percent: 0, message: "", phase: "" });
+  const [animatedMessage, setAnimatedMessage] = useState("");
+  const [dotCount, setDotCount] = useState(0);
+
+  useEffect(() => {
+    const unsubs: (() => void)[] = [];
+    listen<any>("scan-progress", (event) => {
+      setProgressFiles(event.payload.total_files);
+      setProgressCurrentFile(event.payload.current_file);
+    }).then(u => unsubs.push(u));
+
+    listen<any>("push-progress", (event) => {
+      const p = event.payload;
+      setPushProgress({
+        percent: p.percent ?? 0,
+        message: p.message ?? "",
+        phase: p.phase ?? "",
+      });
+    }).then(u => unsubs.push(u));
+
+    listen<any>("push-log", (event) => {
+      const { phase, message } = event.payload;
+      onPushLog(formatPushLog(phase, message));
+    }).then(u => unsubs.push(u));
+
+    listen<any>("push-alert", (event) => {
+      const { type, title, body } = event.payload;
+      if (type === "force_push") {
+        setShowForceConfirm(true);
+        notify(title, body);
+      }
+    }).then(u => unsubs.push(u));
+
+    return () => { unsubs.forEach(u => u()); };
+  }, [onPushLog]);
+useEffect(() => {
+  if (!pushing) {
+    setAnimatedMessage("");
+    return;
+  }
+  const interval = setInterval(() => {
+    setDotCount(prev => (prev + 1) % 4);
+  }, 500);
+  return () => clearInterval(interval);
+}, [pushing]);
+
+
+  useEffect(() => {
+    if (!localPath) {
+      setScanResult(null);
+      setScanError(null);
+      return;
+    }
+
+    setScanLoading(true);
+    setScanError(null);
+    setScanResult(null);
+
+    const runScan = async () => {
+      try {
+        setProgressFiles(0);
+        setProgressCurrentFile("");
+        const stats = await API.scanProject(localPath);
+        setScanResult(stats);
+      } catch (e: any) {
+        console.error("Scan failed:", e);
+        setScanError(e.message || "Failed to analyze folder");
+      } finally {
+        setScanLoading(false);
+      }
+    };
+
+    runScan();
+  }, [localPath]);
+
+const browsePath = async () => {
+  if (isBrowsing) return; 
+  setIsBrowsing(true);
+  try {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "Select Project Folder"
+    });
+    if (selected && typeof selected === "string") {
+      setLocalPath(selected);
+    }
+  } catch (error) {
+    console.error("Failed to open dialog:", error);
+  } finally {
+    setIsBrowsing(false);
+  }
+};
+
+
+  const handlePush = async (force: boolean = false) => {
+  if (!localPath) return;
+  if (!repo) return;
+  
+  setShowConfirm(false);
+  setShowForceConfirm(false);
+  setShowConfirmAgain(false);
+  
+  if (isRePush && hasPushed) {
+    setIsRePush(false);
+    setShowDuplicateConfirm(false);
+    await executePush(force);
+    return;
+  }
+  
+  if (hasPushed && !force) {
+    setShowConfirmAgain(true);
+    return;
+  }
+  
+  setShowConfirm(true);
+};
+
+const executePush = async (force: boolean) => {
+  if (!repo) {
+    onPushLog("✗ Error: No repository selected");
+    setPushing(false);
+    return;
+  }
+  
+  setPushing(true);
+  setPushResult(null);
+  setPushProgress({ percent: 2, message: tr("pushing"), phase: "preparing" });
+  onPushLog(`Preparing: Starting push to ${repo.full_name}...`);
+
+  const controller = new AbortController();
+  pushAbortControllerRef.current = controller;
+
+  try {
+    const secret = await invoke<string>("get_app_secret");
+    const result = await API.pushProject({
+      secret,
+      repo_full_name: repo.full_name,
+      local_path: localPath,
+      commit_message: commitMsg || undefined,
+      clean_before_push: true,
+      is_private: repo.private,
+      force_push: force,
+      preview_secrets: scanResult?.secrets_found ?? 0,
+      preview_lines_of_code: scanResult?.lines_of_code ?? 0,
+      preview_total_size_mb: scanResult?.total_size_mb ?? 0,
+      preview_clean_size_mb: scanResult?.clean_size_mb ?? 0,
+    }, controller.signal);
+
+    if (result.success) {
+      setPushProgress({ percent: 100, message: tr("push_success"), phase: "done" });
+      setPushResult(result);
+      setPushing(false);
+      onPushComplete(result);
+      setShowDuplicateConfirm(true);
+      setHasPushed(true);
+      setLastPushTime(new Date());
+    } else if (isForcePushError(result.error)) {
+      setPushing(false);
+      setShowForceConfirm(true);
+      notify(tr("force_push_required"), tr("force_push_msg"));
+    } else {
+      onPushLog(`✗ Error: ${result.error}`);
+      setPushResult(result);
+      setPushing(false);
+      onPushComplete(result);
+    }
+  } catch (e: any) {
+    if (e.name === "AbortError") {
+      onPushLog(`✗ Upload cancelled by user`);
+      setPushResult({
+        success: false, files_pushed: 0, files_cleaned: 0,
+        secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: null,
+        error: "Upload cancelled",
+      });
+      setPushing(false);
+    } else {
+      const errMsg = e.message || "";
+      if (isForcePushError(errMsg)) {
+        setPushing(false);
+        setShowForceConfirm(true);
+        notify(tr("force_push_required"), tr("force_push_msg"));
+      } else {
+        onPushLog(`✗ Error: ${e.message}`);
+        setPushResult({
+          success: false, files_pushed: 0, files_cleaned: 0,
+          secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: null,
+          error: e.message,
+        });
+        setPushing(false);
+        onPushComplete({
+          success: false, files_pushed: 0, files_cleaned: 0,
+          secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: null,
+          error: e.message,
+        });
+      }
+    }
+  } finally {
+    pushAbortControllerRef.current = null;
+  }
+};
+
+
+
+  const handleCancelPushConfirmed = async () => {
+    setShowCancelConfirm(false);
+    if (pushAbortControllerRef.current) {
+      pushAbortControllerRef.current.abort();
+    }
+    if (repo) {
+      try {
+        await API.cancelPush(repo.full_name);
+      } catch (err) {
+        console.error("Cancel API call failed:", err);
+      }
+    }
+    setPushing(false);
+  };
+
+  const handleCancelPush = () => {
+    setShowCancelConfirm(true);
+  };
+
+  if (!repo) {
+    return (
+      <div style={{
+        flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+        flexDirection: "column", gap: 12, color: "var(--text3)",
+      }}>
+        <ChevronRight size={32} opacity={0.3} />
+        <p style={{ fontSize: 13 }}>{tr("no_repo_selected")}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{
+      flex: 1, display: "flex", flexDirection: "column", overflow: "hidden",
+    }}>
+      <div style={{
+        padding: "16px 20px 12px",
+        borderBottom: "1px solid var(--border)",
+        flexShrink: 0,
+      }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+          <div style={{
+            width: 32, height: 32, borderRadius: "var(--radius)",
+            background: "var(--surface2)",
+            border: "1px solid var(--border2)",
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}>
+            <FileCode size={14} color="var(--accent)" />
+          </div>
+          <div>
+            <h2 style={{ fontSize: 14, fontWeight: 700, letterSpacing: "-0.2px" }}>
+              {repo.name}
+            </h2>
+            <p style={{ fontSize: 10, color: "var(--text2)", margin: 0 }}>
+              {repo.full_name}
+            </p>
+          </div>
+          <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+            <Chip
+              icon={repo.private ? <Lock size={9} /> : <Unlock size={9} />}
+              label={repo.private ? tr("private") : tr("public")}
+              color={repo.private ? "var(--yellow)" : "var(--accent3)"}
+            />
+            {repo.language && <Chip label={repo.language} color="var(--accent)" />}
+            <Chip icon={<Star size={9} />} label={String(repo.stargazers_count)} color="var(--text2)" />
+          </div>
+        </div>
+        {repo.description && (
+          <p style={{ fontSize: 11, color: "var(--text2)", paddingLeft: 40, margin: 0 }}>
+            {repo.description}
+          </p>
+        )}
+      </div>
+
+      <div style={{ flex: 1, overflowY: "auto", padding: "20px 24px" }}>
+
+        <div style={{
+          background: "linear-gradient(135deg, rgba(108,92,231,0.06) 0%, rgba(0,206,201,0.03) 100%)",
+          border: "1px solid rgba(108,92,231,0.15)",
+          borderRadius: "var(--radius)",
+          padding: "12px 16px",
+          marginBottom: 16,
+          display: "flex",
+          alignItems: "center",
+          gap: 12,
+        }}>
+          <div style={{
+            background: "rgba(108,92,231,0.12)",
+            borderRadius: 8,
+            width: 32,
+            height: 32,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+          }}>
+            <HelpCircle size={16} color="var(--accent)" />
+          </div>
+          <div style={{ flex: 1 }}>
+            <p style={{ fontSize: 11, fontWeight: 600, color: "var(--text)", margin: 0 }}>
+              {tr("how_it_works_banner_title")}
+            </p>
+            <p style={{ fontSize: 10, color: "var(--text2)", margin: "2px 0 0 0", lineHeight: 1.4 }}>
+              {tr("how_it_works_banner_desc")}
+            </p>
+          </div>
+          <button
+            onClick={onShowHelp}
+            style={{
+              background: "var(--surface3)",
+              border: "1px solid var(--border2)",
+              borderRadius: 6,
+              padding: "4px 10px",
+              fontSize: 10,
+              fontWeight: 600,
+              color: "var(--accent)",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+              transition: "all 0.15s",
+            }}
+            onMouseEnter={e => {
+              (e.currentTarget as HTMLElement).style.background = "var(--accent)";
+              (e.currentTarget as HTMLElement).style.color = "#fff";
+            }}
+            onMouseLeave={e => {
+              (e.currentTarget as HTMLElement).style.background = "var(--surface3)";
+              (e.currentTarget as HTMLElement).style.color = "var(--accent)";
+            }}
+          >
+            {tr("learn_more")}
+          </button>
+        </div>
+
+        <Section label={tr("select_project")}>
+          <div style={{ display: "flex", gap: 8 }}>
+            <div style={{
+              flex: 1,
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              display: "flex", alignItems: "center", gap: 8,
+              padding: "0 12px",
+            }}>
+              <FolderOpen size={12} color="var(--text3)" />
+              <input
+                value={localPath}
+                onChange={e => setLocalPath(e.target.value)}
+                placeholder={tr("no_project_selected")}
+                style={{
+                  background: "none", border: "none", outline: "none",
+                  color: "var(--text)", fontSize: 12, width: "100%",
+                  fontFamily: "'Geist Mono'", padding: "10px 0",
+                }}
+              />
+            </div>
+            <button onClick={browsePath} style={btnStyle("secondary")}>
+              {tr("browse")}
+            </button>
+          </div>
+          {scanLoading && (
+            <div style={{
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              padding: 14,
+              textAlign: "center",
+              color: "var(--text2)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 8,
+              fontSize: 11,
+              marginTop: 10,
+            }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <RefreshCw size={12} className="spinner" color="var(--accent)" />
+                {tr("scan_preview_loading")}
+              </div>
+              {progressFiles > 0 && (
+                <div style={{
+                  fontSize: 10,
+                  color: "var(--text3)",
+                  marginTop: 4,
+                  width: "100%",
+                  textAlign: "center",
+                }}>
+                  <span style={{ fontWeight: 600, color: "var(--accent)" }}>{progressFiles}</span> files scanned...
+                  {progressCurrentFile && (
+                    <div style={{
+                      fontFamily: "'Geist Mono'",
+                      fontSize: 9,
+                      color: "var(--text3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: "100%",
+                      marginTop: 4,
+                      padding: "2px 8px",
+                      background: "var(--surface3)",
+                      borderRadius: 4,
+                    }}>
+                      {progressCurrentFile}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {scanError && (
+            <div style={{
+              background: "rgba(225,112,85,0.08)",
+              border: "1px solid rgba(225,112,85,0.2)",
+              borderRadius: "var(--radius)",
+              padding: 10,
+              color: "var(--red)",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 11,
+              marginTop: 10,
+            }}>
+              <AlertCircle size={12} />
+              {scanError}
+            </div>
+          )}
+
+          {scanResult && (
+            <div style={{
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              padding: "12px 16px",
+              marginTop: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid var(--border)", paddingBottom: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)" }}>
+                  {tr("scan_preview_title")}
+                </span>
+                <span style={{ fontSize: 9, color: "var(--accent)", background: "rgba(108,92,231,0.1)", padding: "2px 6px", borderRadius: 4, fontWeight: 500 }}>
+                  {scanResult.lines_of_code ? scanResult.lines_of_code.toLocaleString() : 0} {tr("stats_badge_loc")}
+                </span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>{tr("scan_preview_clean_files")}</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text)" }}>
+                    {scanResult.clean_files} <span style={{ fontSize: 8, fontWeight: 400, color: "var(--text3)" }}>/ {scanResult.total_files}</span>
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>{tr("scan_preview_clean_size")}</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--green)" }}>
+                    {scanResult.clean_size_mb} {tr("stats_badge_size")} <span style={{ fontSize: 8, fontWeight: 400, color: "var(--text3)" }}>/ {scanResult.total_size_mb} {tr("stats_badge_size")}</span>
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>{tr("scan_preview_skipped_dirs")}</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent3)" }}>
+                    {scanResult.skipped_dirs}
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 9, color: "var(--text3)" }}>{tr("scan_preview_skipped_files")}</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text2)" }}>
+                    {scanResult.skipped_files}
+                  </span>
+                </div>
+              </div>
+
+              {scanResult.secrets_found > 0 && (
+                <div style={{
+                  background: "rgba(253,203,110,0.1)",
+                  border: "1px solid rgba(253,203,110,0.2)",
+                  borderRadius: 6,
+                  padding: "6px 10px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  color: "var(--yellow)",
+                  fontSize: 10,
+                  marginTop: 2,
+                }}>
+                  <Shield size={11} />
+                  <span>
+                    {scanResult.secrets_found} {tr("scan_preview_secrets")}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </Section>
+
+        <Section label={tr("commit_message")}>
+          <input
+            value={commitMsg}
+            onChange={e => setCommitMsg(e.target.value)}
+            placeholder={tr("commit_placeholder")}
+            style={{
+              width: "100%",
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              padding: "10px 12px",
+              color: "var(--text)",
+              fontSize: 12,
+              fontFamily: "inherit",
+              outline: "none",
+            }}
+          />
+        </Section>
+
+        <Section label={tr("options_title") ?? "Options"}>
+          <div style={{
+            display: "flex", alignItems: "flex-start", gap: 10,
+            padding: "12px 14px",
+            background: "rgba(108,92,231,0.06)",
+            border: "1px solid rgba(108,92,231,0.15)",
+            borderRadius: "var(--radius)",
+          }}>
+            <div style={{
+              width: 18, height: 18, borderRadius: "50%",
+              background: "rgba(108,92,231,0.15)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              color: "var(--accent)", flexShrink: 0, marginTop: 1,
+            }}>
+              <Check size={11} color="var(--accent)" />
+            </div>
+            <div>
+              <p style={{ fontSize: 12, fontWeight: 600, color: "var(--text)" }}>{tr("will_be_cleaned_title")}</p>
+              <p style={{ fontSize: 11, color: "var(--text2)", marginTop: 2, lineHeight: 1.4 }}>
+                {tr("will_be_cleaned_desc")}
+              </p>
+            </div>
+          </div>
+        </Section>
+
+        <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 8 }}>
+         {pushing && (
+  <div>
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+      <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)" }}>{tr("upload_progress")}</span>
+      <span style={{ fontSize: 11, fontWeight: 700, color: "var(--accent)", fontFamily: "'Geist Mono'" }}>
+        {pushProgress.percent}%
+      </span>
+    </div>
+    {pushProgress.message && (
+      <p style={{ fontSize: 9, color: "var(--text3)", margin: "0 0 6px 0", fontFamily: "'Geist Mono'" }}>
+        {animatedMessage || pushProgress.message}
+      </p>
+    )}
+    <div style={{
+      width: "100%", height: 8, background: "var(--surface2)",
+      borderRadius: "var(--radius)", overflow: "hidden", border: "1px solid var(--border)",
+      boxShadow: "inset 0 1px 3px rgba(0,0,0,0.2)",
+    }}>
+      <div style={{
+        height: "100%",
+        background: "linear-gradient(90deg, var(--accent), var(--accent3))",
+        width: `${Math.max(pushProgress.percent, 3)}%`,
+        transition: "width 0.3s ease-out",
+        boxShadow: "0 0 10px rgba(108,92,231,0.6)",
+      }} />
+    </div>
+  </div>
+)}
+
+          <div style={{ display: "flex", gap: 12, marginTop: 8 }}>
+  <button
+  onClick={() => {
+    if (!localPath) {
+      notify("Warning", "Please select a project folder first");
+      return;
+    }
+    if (pushing) return;
+    if (hasPushed) {
+      setShowConfirmAgain(true);
+    } else {
+      setShowConfirm(true);
+    }
+  }}
+  disabled={!localPath || pushing}
+  style={{
+    ...btnStyle("primary"),
+    flex: 2,
+    padding: pushing ? "10px 0" : "12px 0",
+    fontSize: pushing ? 12 : 13,
+    fontWeight: 600,
+    opacity: !localPath ? 0.5 : 1,
+    cursor: !localPath ? "not-allowed" : "pointer",
+  }}
+>
+  {pushing ? (
+    <><RefreshCw size={13} className="spinner" /> {tr("pushing")}</>
+  ) : hasPushed ? (
+    <><Upload size={14} /> {tr("push_again")}</>
+  ) : (
+    <><Upload size={14} /> {tr("push_update")}</>
+  )}
+</button>
+
+  {pushing && (
+    <button
+      onClick={handleCancelPush}
+      style={{
+        ...btnStyle("secondary"),
+        flex: 1,
+        padding: "10px 0",
+        borderColor: "var(--red)",
+        color: "var(--red)",
+      }}
+    >
+      <X size={13} /> {tr("cancel_upload")}
+    </button>
+  )}
+
+  {hasPushed && !pushing && (
+    <button
+      onClick={() => {
+        setHasPushed(false);
+        setLocalPath("");
+        setCommitMsg("");
+        setScanResult(null);
+        setPushResult(null);
+        setPushProgress({ percent: 0, message: "", phase: "" });
+      }}
+      style={{
+        ...btnStyle("secondary"),
+        flex: 1,
+        padding: "10px 0",
+        background: "var(--surface3)",
+        borderColor: "var(--accent3)",
+        color: "var(--accent3)",
+      }}
+      onMouseEnter={e => {
+        e.currentTarget.style.background = "var(--surface2)";
+        e.currentTarget.style.borderColor = "var(--accent)";
+        e.currentTarget.style.color = "var(--accent)";
+      }}
+      onMouseLeave={e => {
+        e.currentTarget.style.background = "var(--surface3)";
+        e.currentTarget.style.borderColor = "var(--accent3)";
+        e.currentTarget.style.color = "var(--accent3)";
+      }}
+    >
+      <RefreshCw size={13} /> {tr("new_push")}
+    </button>
+  )}
+</div>
+          {!localPath && !pushing && (
+            <div style={{
+              fontSize: 10,
+              color: "var(--yellow)",
+              marginTop: 8,
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 10px",
+              background: "rgba(253,203,110,0.1)",
+              borderRadius: "var(--radius)",
+            }}>
+              <AlertCircle size={10} />
+              <span>{tr("please_select_folder")}</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {showConfirm && (
+        <Modal onClose={() => setShowConfirm(false)}>
+          <div style={{ textAlign: "center", padding: "8px 0" }}>
+            <div style={{
+              width: 48, height: 48, borderRadius: "50%",
+              background: "rgba(108,92,231,0.15)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              margin: "0 auto 16px",
+            }}>
+              <Upload size={20} color="var(--accent)" />
+            </div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
+              {tr("confirm_push")} {repo.name}
+            </h3>
+            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24 }}>
+              {tr("confirm_push_msg")}
+            </p>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                onClick={() => setShowConfirm(false)}
+                style={{ ...btnStyle("secondary"), flex: 1, padding: "10px 0" }}
+              >
+                {tr("cancel")}
+              </button>
+<button
+  onClick={() => {
+    setShowConfirm(false);
+    executePush(false);
+  }}
+  style={{ ...btnStyle("primary"), flex: 1, padding: "10px 0" }}
+>
+  {tr("confirm")}
+</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {showCancelConfirm && (
+        <Modal onClose={() => setShowCancelConfirm(false)}>
+          <div style={{ textAlign: "center", padding: "8px 0" }}>
+            <div style={{
+              width: 48, height: 48, borderRadius: "50%",
+              background: "rgba(225,112,85,0.15)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              margin: "0 auto 16px",
+            }}>
+              <AlertCircle size={20} color="var(--red)" />
+            </div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
+              {tr("cancel_upload_confirm")}
+            </h3>
+            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24 }}>
+              {tr("cancel_upload_msg")}
+            </p>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                onClick={() => setShowCancelConfirm(false)}
+                style={{ ...btnStyle("secondary"), flex: 1, padding: "10px 0" }}
+              >
+                {tr("cancel")}
+              </button>
+              <button
+                onClick={handleCancelPushConfirmed}
+                style={{
+                  ...btnStyle("primary"),
+                  background: "var(--red)",
+                  borderColor: "var(--red)",
+                  color: "#fff",
+                  flex: 1,
+                  padding: "10px 0"
+                }}
+                onMouseEnter={e => {
+                  e.currentTarget.style.background = "#ff7675";
+                  e.currentTarget.style.borderColor = "#ff7675";
+                }}
+                onMouseLeave={e => {
+                  e.currentTarget.style.background = "var(--red)";
+                  e.currentTarget.style.borderColor = "var(--red)";
+                }}
+              >
+                {tr("cancel_upload_yes")}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {showForceConfirm && (
+        <Modal onClose={() => setShowForceConfirm(false)}>
+          <div style={{ textAlign: "center", padding: "8px 0" }}>
+            <div style={{
+              width: 48, height: 48, borderRadius: "50%",
+              background: "rgba(225,112,85,0.15)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              margin: "0 auto 16px",
+            }}>
+              <AlertCircle size={20} color="var(--red)" strokeWidth={2} />
+            </div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, color: "var(--red)" }}>
+              {tr("force_push_required")}
+            </h3>
+            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24, lineHeight: 1.4 }}>
+              {tr("force_push_msg")}
+            </p>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                onClick={() => setShowForceConfirm(false)}
+                style={{ ...btnStyle("secondary"), flex: 1, padding: "10px 0" }}
+              >
+                {tr("cancel")}
+              </button>
+              <button
+                onClick={() => {
+                  setShowForceConfirm(false);
+                  executePush(true);
+                }}
+                style={{
+                  ...btnStyle("primary"),
+                  background: "var(--red)",
+                  borderColor: "var(--red)",
+                  color: "#fff",
+                  flex: 1,
+                  padding: "10px 0"
+                }}
+                onMouseEnter={e => {
+                  e.currentTarget.style.background = "#ff7675";
+                  e.currentTarget.style.borderColor = "#ff7675";
+                }}
+                onMouseLeave={e => {
+                  e.currentTarget.style.background = "var(--red)";
+                  e.currentTarget.style.borderColor = "var(--red)";
+                }}
+              >
+                {tr("force_push_btn")}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {showConfirmAgain && (
+  <Modal onClose={() => setShowConfirmAgain(false)}>
+    <div style={{ textAlign: "center", padding: "8px 0" }}>
+      <div style={{
+        width: 48, height: 48, borderRadius: "50%",
+        background: "rgba(253,203,110,0.15)",
+        display: "flex", alignItems: "center", justifyContent: "center",
+        margin: "0 auto 16px",
+      }}>
+        <AlertCircle size={20} color="var(--yellow)" />
+      </div>
+      <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8, color: "var(--yellow)" }}>
+        {tr("push_again_warning_title")}
+      </h3>
+      <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24, lineHeight: 1.4 }}>
+        {tr("push_again_warning_msg").replace("{minutes}", String(lastPushTime ? Math.floor((Date.now() - lastPushTime.getTime()) / 60000) : 0))}
+      </p>
+      <div style={{ display: "flex", gap: 10 }}>
+        <button
+          onClick={() => setShowConfirmAgain(false)}
+          style={{ ...btnStyle("secondary"), flex: 1, padding: "10px 0" }}
+        >
+          {tr("cancel")}
+        </button>
+        <button
+          onClick={() => {
+            setShowConfirmAgain(false);
+            setShowConfirm(true);
+          }}
+          style={{ ...btnStyle("primary"), flex: 1, padding: "10px 0", background: "var(--accent)", borderColor: "var(--accent)" }}
+        >
+          <Upload size={12} /> {tr("push_again")}
+        </button>
+      </div>
+    </div>
+  </Modal>
+)}
+
+
+       {showDuplicateConfirm && (
+  <Modal onClose={() => setShowDuplicateConfirm(false)}>
+    <div style={{ textAlign: "center", padding: "8px 0" }}>
+      
+      <div style={{
+        background: "linear-gradient(135deg, rgba(0,184,148,0.1) 0%, rgba(108,92,231,0.05) 100%)",
+        border: "1px solid rgba(0,184,148,0.3)",
+        borderRadius: "var(--radius-lg)",
+        padding: "20px",
+        marginBottom: 24,
+        textAlign: "center",
+      }}>
+        <div style={{
+          width: 48,
+          height: 48,
+          borderRadius: "50%",
+          background: "rgba(0,184,148,0.15)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          margin: "0 auto 12px",
+        }}>
+          <Check size={24} color="var(--green)" strokeWidth={2.5} />
+        </div>
+        <p style={{
+          fontSize: 14,
+          fontWeight: 700,
+          color: "var(--green)",
+          marginBottom: 8,
+        }}>
+          {tr("push_success")}
+        </p>
+        <p style={{
+          fontSize: 12,
+          color: "var(--text2)",
+          marginBottom: 16,
+        }}>
+          {tr("push_success_message")}
+        </p>
+        <div style={{
+          padding: "10px 16px",
+          background: "rgba(108,92,231,0.12)",
+          borderRadius: "var(--radius)",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 10,
+        }}>
+          <Github size={16} color="var(--accent)" />
+          <a
+            href={repo?.html_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              color: "var(--accent)",
+              textDecoration: "none",
+              fontSize: 12,
+              fontWeight: 500,
+            }}
+            onMouseEnter={e => {
+              e.currentTarget.style.textDecoration = "underline";
+            }}
+            onMouseLeave={e => {
+              e.currentTarget.style.textDecoration = "none";
+            }}
+          >
+            {repo?.full_name}
+          </a>
+        </div>
+      </div>
+      
+      {pushResult && (
+        <div style={{
+          background: "var(--surface2)", 
+          borderRadius: "var(--radius-lg)", 
+          padding: "14px 16px",
+          marginBottom: 24, 
+          fontSize: 12, 
+          textAlign: "left",
+          border: "1px solid var(--border)"
+        }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
+            <span style={{ color: "var(--text3)" }}>📁 Files pushed:</span>
+            <span style={{ color: "var(--accent)", fontWeight: 600 }}>{pushResult.files_pushed}</span>
+          </div>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
+            <span style={{ color: "var(--text3)" }}>🧹 Files cleaned:</span>
+            <span style={{ color: "var(--accent3)", fontWeight: 600 }}>{pushResult.files_cleaned}</span>
+          </div>
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <span style={{ color: "var(--text3)" }}>💾 Size saved:</span>
+            <span style={{ color: "var(--green)", fontWeight: 600 }}>{(pushResult.total_size_mb - pushResult.clean_size_mb)} MB</span>
+          </div>
+        </div>
+      )}
+      
+      <div style={{ display: "flex", gap: 12 }}>
+        <button
+         onClick={() => {
+          console.log("Opening URL:", repo?.html_url);
+         if (repo?.html_url) {
+         shellOpen(repo.html_url);
+              } else {
+                 notify("Error", "Repository URL not found");
+             }
+          }}
+          style={{ 
+            ...btnStyle("primary"), 
+            flex: 1, 
+            padding: "12px 0",
+            background: "var(--accent)",
+            borderColor: "var(--accent)",
+            fontSize: 13,
+            fontWeight: 600,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+          }}
+        >
+          <Github size={16} /> {tr("open_repo_github")}
+        </button>
+        <button
+          onClick={() => {
+            setShowDuplicateConfirm(false);
+            setIsRePush(true);
+            executePush(false);
+          }}
+          style={{ 
+            ...btnStyle("primary"), 
+            flex: 1, 
+            padding: "12px 0", 
+            background: "var(--green)", 
+            borderColor: "var(--green)",
+            fontSize: 13,
+            fontWeight: 600,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+          }}
+        >
+          <Upload size={16} /> {tr("push_again")}
+        </button>
+      </div>
+    </div>
+  </Modal>
+)}
+
+    </div>
+  );
+}
+
+function LogPanel({ logs, history, onClear, tr }: {
+  logs: string[];
+  history: PushRecord[];
+  onClear: () => void;
+  tr: (k: string) => string;
+}) {
+  const [tab, setTab] = useState<"log" | "history">("log");
+  const logRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [logs]);
+
+  return (
+    <div style={{
+      width: 280, flexShrink: 0,
+      background: "var(--sidebar)",
+      borderLeft: "1px solid var(--border)",
+      display: "flex", flexDirection: "column",
+    }}>
+      <div style={{
+        display: "flex",
+        borderBottom: "1px solid var(--border)",
+        padding: "0 10px",
+      }}>
+        {[
+          { id: "log",     label: tr("activity_log"), icon: <Zap size={10} /> },
+          { id: "history", label: tr("recent_pushes"), icon: <History size={10} /> },
+        ].map(tb => (
+          <button
+            key={tb.id}
+            onClick={() => setTab(tb.id as "log" | "history")}
+            style={{
+              padding: "8px 10px",
+              background: "none", border: "none",
+              borderBottom: `2px solid ${tab === tb.id ? "var(--accent)" : "transparent"}`,
+              color: tab === tb.id ? "var(--text)" : "var(--text3)",
+              cursor: "pointer",
+              display: "flex", alignItems: "center", gap: 4,
+              fontSize: 10, fontWeight: 500,
+              transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)",
+              fontFamily: "inherit",
+            }}
+          >
+            {tb.icon} {tb.label}
+          </button>
+        ))}
+        <div style={{ flex: 1 }} />
+        {tab === "log" && (
+          <button
+            onClick={onClear}
+            style={{
+              padding: "10px 8px",
+              background: "none", border: "none",
+              color: "var(--text3)", cursor: "pointer",
+              display: "flex", alignItems: "center",
+            }}
+          >
+            <Trash2 size={11} />
+          </button>
+        )}
+      </div>
+
+      <div style={{
+        flex: 1, 
+        position: "relative",
+        overflow: "hidden",
+      }}>
+        <div
+          ref={logRef}
+          style={{
+            position: "absolute",
+            left: tab === "log" ? 0 : "-100%",
+            width: "100%",
+            height: "100%",
+            overflowY: "auto",
+            padding: 10,
+            fontFamily: "'Geist Mono'", 
+            fontSize: 10,
+            transition: "left 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
+          }}
+        >
+          {logs.length === 0 ? (
+            <p style={{ color: "var(--text3)", textAlign: "center", marginTop: 24, fontSize: 11 }}>
+              {tr("no_activity")}
+            </p>
+          ) : logs.map((log, i) => (
+            <div key={i} style={{ marginBottom: 2, lineHeight: 1.4 }}>
+              <span style={{ color: getLogColor(log) }}>{log}</span>
+            </div>
+          ))}
+        </div>
+
+        <div 
+          style={{ 
+            position: "absolute",
+            left: tab === "history" ? 0 : "100%",
+            width: "100%",
+            height: "100%",
+            overflowY: "auto", 
+            padding: 6,
+            transition: "left 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
+          }}>
+          {history.length === 0 ? (
+            <p style={{ color: "var(--text3)", textAlign: "center", marginTop: 24, fontSize: 11 }}>
+              {tr("no_history")}
+            </p>
+          ) : history.map(record => (
+            <div key={record.id} style={{
+              padding: "10px 12px",
+              background: "var(--surface2)",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+              marginBottom: 6,
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <a
+                  href={record.repo_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{
+                    fontSize: 10, fontWeight: 700, color: "var(--accent)",
+                    textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis",
+                    whiteSpace: "nowrap", flex: 1, marginRight: 6,
+                  }}
+                >
+                  {record.repo_name.split("/")[1] ?? record.repo_name}
+                </a>
+                <span style={{
+                  fontSize: 7, fontWeight: 600, padding: "1px 4px", borderRadius: 3,
+                  background: record.is_private ? "rgba(253,203,110,0.15)" : "rgba(108,92,231,0.15)",
+                  color: record.is_private ? "var(--yellow)" : "var(--accent)",
+                }}>
+                  {record.is_private ? tr("private") : tr("public")}
+                </span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 8px", borderTop: "1px dashed var(--border)", borderBottom: "1px dashed var(--border)", padding: "4px 0" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 9, color: "var(--text2)" }}>
+                  <Upload size={8} color="var(--accent)" />
+                  <span>{record.files_pushed} {tr("files")}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 9, color: "var(--text2)" }}>
+                  <Trash2 size={8} color="var(--accent3)" />
+                  <span>{record.files_cleaned} {tr("files_cleaned").split(" ")[0]}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 9, color: "var(--text2)" }}>
+                  <FileCode size={8} color="var(--text3)" />
+                  <span>{record.lines_of_code ? record.lines_of_code.toLocaleString() : 0} {tr("stats_badge_loc")}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 9, color: "var(--text2)" }}>
+                  <Clock size={8} color="var(--green)" />
+                  <span>{record.total_size_mb}MB → {record.clean_size_mb}MB</span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 8, color: "var(--text3)" }}>
+                <span>{new Date(record.created_at).toLocaleDateString()}</span>
+                {record.secrets_blocked > 0 && (
+                  <span style={{ display: "flex", alignItems: "center", gap: 2, color: "var(--yellow)", fontWeight: 600 }}>
+                    <Shield size={8} />
+                    {record.secrets_blocked} Blocked
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Section({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <p style={{ fontSize: 11, color: "var(--text3)", fontWeight: 600, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+        {label}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+function Chip({ icon, label, color }: { icon?: React.ReactNode; label: string; color: string }) {
+  return (
+    <div style={{
+      display: "flex", alignItems: "center", gap: 4,
+      padding: "3px 8px", borderRadius: 5,
+      background: `${color}15`,
+      border: `1px solid ${color}30`,
+      color,
+      fontSize: 10, fontWeight: 500,
+    }}>
+      {icon}{label}
+    </div>
+  );
+}
+
+function StatBadge({ icon, val, color }: { icon: React.ReactNode; val: number; color: string }) {
+  return (
+    <span style={{
+      display: "inline-flex", alignItems: "center", gap: 3,
+      fontSize: 10, color, fontFamily: "'Geist Mono'",
+    }}>
+      {icon}{val}
+    </span>
+  );
+}
+
+function Modal({ children, onClose }: { children: React.ReactNode; onClose: () => void }) {
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
+      }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        className="fade-in"
+        style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border2)",
+          borderRadius: "var(--radius-lg)",
+          padding: "24px 28px",
+          width: 380,
+          position: "relative",
+        }}
+      >
+        <button
+          onClick={onClose}
+          style={{
+            position: "absolute",
+            top: 12,
+            right: 12,
+            background: "none",
+            border: "none",
+            color: "var(--text3)",
+            cursor: "pointer",
+            padding: 4,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: 4,
+          }}
+          onMouseEnter={e => {
+            e.currentTarget.style.background = "var(--surface2)";
+            e.currentTarget.style.color = "var(--text)";
+          }}
+          onMouseLeave={e => {
+            e.currentTarget.style.background = "transparent";
+            e.currentTarget.style.color = "var(--text3)";
+          }}
+        >
+          <X size={14} />
+        </button>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function var_(v: string) { return `var(${v})`; }
+
+function btnStyle(variant: "primary" | "secondary") {
+  return {
+    display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6,
+    padding: "8px 14px",
+    background: variant === "primary" ? "var(--accent)" : "var(--surface2)",
+    border: `1px solid ${variant === "primary" ? "var(--accent)" : "var(--border)"}`,
+    borderRadius: "var(--radius)",
+    color: variant === "primary" ? "#fff" : "var(--text)",
+    fontSize: 12, fontWeight: 500,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    transition: "all 0.15s",
+  } as React.CSSProperties;
+}
+
+function getLogColor(log: string) {
+  const lower = log.toLowerCase();
+  if (lower.includes("✗") || lower.includes("error") || lower.includes("failed")) {
+    return "var(--red)";
+  }
+  if (lower.includes("⚠") || lower.includes("warn") || lower.includes("secret")) {
+    return "var(--yellow)";
+  }
+  if (lower.includes("cleaning:") || lower.includes("removed junk") || lower.includes("skipped folder")) {
+    return "var(--yellow)";
+  }
+  if (lower.includes("copying:") || lower.includes("uploading:") || lower.includes("upload") || lower.includes("✓") || lower.includes("success")) {
+    return "var(--green)";
+  }
+  if (lower.includes("git:") || lower.includes("committing") || lower.includes("staging")) {
+    return "var(--accent3)";
+  }
+  if (lower.includes("preparing:")) {
+    return "var(--text2)";
+  }
+  return "var(--text2)";
+}
+
+function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => string }) {
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300,
+        backdropFilter: "blur(8px)",
+      }}
+      className="fade-in"
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border2)",
+          borderRadius: 16,
+          padding: "24px 28px",
+          width: 520,
+          maxHeight: "85vh",
+          display: "flex",
+          flexDirection: "column",
+          gap: 16,
+          boxShadow: "0 20px 40px rgba(0,0,0,0.4)",
+          overflow: "hidden",
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--border)", paddingBottom: 12 }}>
+          <div>
+            <h2 style={{ fontSize: 15, fontWeight: 700, display: "flex", alignItems: "center", gap: 8, color: "var(--text)", margin: 0 }}>
+              <HelpCircle size={16} color="var(--accent)" />
+              {tr("help_modal_title")}
+            </h2>
+            <p style={{ fontSize: 10, color: "var(--text2)", marginTop: 4, marginBottom: 0 }}>
+              {tr("help_modal_subtitle")}
+            </p>
+          </div>
+          <button
+            onClick={onClose}
+            style={{
+              background: "none", border: "none", cursor: "pointer",
+              color: "var(--text3)", display: "flex", padding: 4,
+            }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12, paddingRight: 4 }}>
+          {[
+            { title: tr("help_step_1_title"), desc: tr("help_step_1_desc"), icon: <Search size={14} color="var(--accent)" /> },
+            { title: tr("help_step_2_title"), desc: tr("help_step_2_desc"), icon: <FolderOpen size={14} color="var(--accent3)" /> },
+            { title: tr("help_step_3_title"), desc: tr("help_step_3_desc"), icon: <Upload size={14} color="var(--green)" /> },
+            { title: tr("help_step_4_title"), desc: tr("help_step_4_desc"), icon: <Shield size={14} color="var(--yellow)" /> },
+          ].map((step, idx) => (
+            <div
+              key={idx}
+              style={{
+                display: "flex",
+                gap: 12,
+                background: "var(--surface2)",
+                border: "1px solid var(--border)",
+                borderRadius: 10,
+                padding: "10px 12px",
+              }}
+            >
+              <div style={{
+                width: 28, height: 28, borderRadius: 6,
+                background: "var(--surface3)",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                flexShrink: 0,
+              }}>
+                {step.icon}
+              </div>
+              <div>
+                <h4 style={{ fontSize: 11, fontWeight: 600, color: "var(--text)", margin: "0 0 2px 0" }}>{step.title}</h4>
+                <p style={{ fontSize: 10, color: "var(--text2)", lineHeight: 1.4, margin: 0 }}>{step.desc}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <button
+          onClick={onClose}
+          style={{
+            ...btnStyle("primary"),
+            width: "100%",
+            padding: "10px 0",
+            borderRadius: 8,
+            fontSize: 12,
+            marginTop: 4,
+          }}
+        >
+          {tr("confirm")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function WorkspaceSelectScreen({
+  user, orgs, orgsLoading, tr, onSelect
+}: {
+  user: GitHubUser;
+  orgs: any[];
+  orgsLoading: boolean;
+  tr: (k: string) => string;
+  onSelect: (ws: { type: "personal" | "org"; login: string; avatar_url?: string }) => void;
+}) {
+  return (
+    <div style={{
+      flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+      background: "var(--bg)",
+    }}>
+      <div className="fade-in" style={{
+        background: "var(--surface)",
+        border: "1px solid var(--border2)",
+        borderRadius: "var(--radius-lg)",
+        padding: "40px",
+        textAlign: "center",
+        width: 420,
+        boxShadow: "0 20px 40px rgba(0,0,0,0.4)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 24,
+      }}>
+        <div>
+          <h2 style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.5px", marginBottom: 6 }}>
+            {tr("workspace_selection_title")}
+          </h2>
+          <p style={{ fontSize: 11, color: "var(--text2)", lineHeight: 1.4 }}>
+            {tr("workspace_selection_desc")}
+          </p>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, maxHeight: "250px", overflowY: "auto", paddingRight: 4 }}>
+          <button
+            onClick={() => onSelect({ type: "personal", login: user.login, avatar_url: user.avatar_url })}
+            style={{
+              display: "flex", alignItems: "center", gap: 12, padding: "12px 16px",
+              background: "var(--surface2)", border: "1px solid var(--border)",
+              borderRadius: "var(--radius)", color: "var(--text)", cursor: "pointer",
+              textAlign: "left", transition: "all 0.2s",
+            }}
+            onMouseEnter={e => {
+              e.currentTarget.style.background = "var(--surface3)";
+              e.currentTarget.style.borderColor = "var(--accent)";
+            }}
+            onMouseLeave={e => {
+              e.currentTarget.style.background = "var(--surface2)";
+              e.currentTarget.style.borderColor = "var(--border)";
+            }}
+          >
+            <img src={user.avatar_url} alt="" width={32} height={32} style={{ borderRadius: "50%" }} />
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{user.name || user.login}</div>
+              <div style={{ fontSize: 10, color: "var(--text2)" }}>{tr("personal_account")}</div>
+            </div>
+            <ChevronRight size={16} color="var(--text3)" />
+          </button>
+
+          {orgs.map(org => (
+            <button
+              key={org.id}
+              onClick={() => onSelect({ type: "org", login: org.login, avatar_url: org.avatar_url })}
+              style={{
+                display: "flex", alignItems: "center", gap: 12, padding: "12px 16px",
+                background: "var(--surface2)", border: "1px solid var(--border)",
+                borderRadius: "var(--radius)", color: "var(--text)", cursor: "pointer",
+                textAlign: "left", transition: "all 0.2s",
+              }}
+              onMouseEnter={e => {
+                e.currentTarget.style.background = "var(--surface3)";
+                e.currentTarget.style.borderColor = "var(--accent)";
+              }}
+              onMouseLeave={e => {
+                e.currentTarget.style.background = "var(--surface2)";
+                e.currentTarget.style.borderColor = "var(--border)";
+              }}
+            >
+              <img src={org.avatar_url} alt="" width={32} height={32} style={{ borderRadius: "20%" }} />
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>{org.login}</div>
+                <div style={{ fontSize: 10, color: "var(--text2)" }}>{tr("org_account")}</div>
+              </div>
+              <ChevronRight size={16} color="var(--text3)" />
+            </button>
+          ))}
+
+          {orgsLoading && (
+            <div style={{
+              display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+              padding: "10px 0", color: "var(--text3)", fontSize: 11,
+            }}>
+              <RefreshCw size={12} className="spinner" color="var(--accent)" />
+              <span>Loading organizations...</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+export default function App() {
+  const [lang, setLang] = useState<Lang>("en");
+  const tr = (k: string) => t(lang, k);
+
+  const [user, setUser] = useState<GitHubUser | null>(null);
+  const [authed, setAuthed] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+
+  const [orgs, setOrgs] = useState<any[]>([]);
+  const [orgsLoading, setOrgsLoading] = useState(false);
+  const [currentWorkspace, setCurrentWorkspace] = useState<{ type: "personal" | "org"; login: string; avatar_url?: string } | null>(null);
+  const [showWorkspaceSelect, setShowWorkspaceSelect] = useState(false);
+
+  const [repos, setRepos] = useState<Repo[]>([]);
+  const [reposLoading, setReposLoading] = useState(false);
+  const [selectedRepo, setSelectedRepo] = useState<Repo | null>(null);
+  const [repoPage, setRepoPage] = useState(1);
+  const [hasMoreRepos, setHasMoreRepos] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [visibilityFilter, setVisibilityFilter] = useState<"all" | "public" | "private">("all");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "owner" | "contributor">("all");
+
+  const [logs, setLogs] = useState<string[]>([]);
+  const [history, setHistory] = useState<PushRecord[]>([]);
+
+  const addLog = (msg: string) =>
+    setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+
+  const loadHistory = useCallback(() => {
+    API.getPushHistory()
+      .then(r => setHistory(r.history || []))
+      .catch(e => {
+        console.error("Failed to load push history:", e);
+        setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ✗ Failed to load history from database`]);
+      });
+  }, []);
+
+  useEffect(() => {
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    document.addEventListener("contextmenu", handleContextMenu);
+    return () => {
+      document.removeEventListener("contextmenu", handleContextMenu);
+    };
+  }, []);
+
+  const checkWorkspaceFlow = async (loggedInUser: GitHubUser) => {
+    setUser(loggedInUser);
+    setShowWorkspaceSelect(true);
+    setOrgsLoading(true);
+    try {
+      const res = await API.listOrgs();
+      const userOrgs = res.orgs || [];
+      setOrgs(userOrgs);
+      if (userOrgs.length === 0) {
+        setShowWorkspaceSelect(false);
+        setCurrentWorkspace({ type: "personal", login: loggedInUser.login, avatar_url: loggedInUser.avatar_url });
+        setAuthed(true);
+      }
+    } catch (e) {
+      console.error("Failed to list orgs:", e);
+      setShowWorkspaceSelect(false);
+      setCurrentWorkspace({ type: "personal", login: loggedInUser.login, avatar_url: loggedInUser.avatar_url });
+      setAuthed(true);
+    } finally {
+      setOrgsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    API.getAuthStatus().then(s => {
+      if (s.authenticated && s.user) {
+        checkWorkspaceFlow(s.user).then(() => setAuthChecked(true));
+      } else {
+        setAuthChecked(true);
+      }
+    }).catch(() => setAuthChecked(true));
+  }, []);
+
+  const loadRepos = useCallback(async (page: number, reset: boolean = false) => {
+    if (!currentWorkspace) return;
+    if (page === 1) {
+      setReposLoading(true);
+    } else {
+      setLoadingMore(true);
+    }
+    
+    try {
+      const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
+      const visibility = visibilityFilter !== "all" ? visibilityFilter : undefined;
+      const affiliation = currentWorkspace.type === "personal" 
+        ? (sourceFilter === "owner" ? "owner" : sourceFilter === "contributor" ? "collaborator,organization_member" : undefined)
+        : undefined;
+
+      const res = await API.listRepos({
+        org,
+        page,
+        per_page: 30,
+        visibility,
+        affiliation,
+      });
+
+      const fetched = res.repos || [];
+      if (reset || page === 1) {
+        setRepos(fetched);
+      } else {
+        setRepos(prev => {
+          const existingIds = new Set(prev.map(r => r.id));
+          const newRepos = fetched.filter(r => !existingIds.has(r.id));
+          return [...prev, ...newRepos];
+        });
+      }
+      setHasMoreRepos(fetched.length >= 30);
+      setRepoPage(page);
+    } catch (e) {
+      console.error("Failed to load repos:", e);
+      setHasMoreRepos(false);
+    } finally {
+      setReposLoading(false);
+      setLoadingMore(false);
+    }
+  }, [currentWorkspace, visibilityFilter, sourceFilter]);
+
+  useEffect(() => {
+    if (!authed || !currentWorkspace) return;
+    loadRepos(1, true);
+  }, [authed, currentWorkspace, visibilityFilter, sourceFilter, loadRepos]);
+
+  useEffect(() => {
+    if (!authed) return;
+    loadHistory();
+  }, [authed, loadHistory]);
+
+  const handleAuth = (loggedInUser?: GitHubUser | null) => {
+    if (loggedInUser) {
+      checkWorkspaceFlow(loggedInUser);
+    } else {
+      API.getAuthStatus().then(status => {
+        if (status.authenticated && status.user) {
+          checkWorkspaceFlow(status.user);
+        }
+      });
+    }
+  };
+
+  const handleLogout = async () => {
+    await API.logout();
+    
+    localStorage.clear();
+    sessionStorage.clear();
+    
+    if (window.indexedDB) {
+      const dbs = await window.indexedDB.databases?.() || [];
+      dbs.forEach(db => {
+        if (db.name) window.indexedDB.deleteDatabase(db.name);
+      });
+    }
+    
+    if ('caches' in window) {
+      const names = await caches.keys();
+      names.forEach(name => caches.delete(name));
+    }
+    
+    setUser(null);
+    setAuthed(false);
+    setRepos([]);
+    setSelectedRepo(null);
+    setCurrentWorkspace(null);
+    setShowWorkspaceSelect(false);
+    setOrgs([]);
+    setLang("en");
+    setHistory([]);
+    setLogs([]);
+    
+    setTimeout(() => {
+      window.location.reload();
+    }, 100);
+  };
+
+  const handlePushComplete = (result: PushResult) => {
+    if (result.success) {
+      addLog(`✓ ${tr("push_success")} — ${result.files_pushed} files, commit ${result.commit_sha?.slice(0, 7)}`);
+      if (result.files_cleaned > 0) addLog(`  ↳ Cleaned ${result.files_cleaned} junk files`);
+      if (result.secrets_blocked > 0) addLog(`  ⚠ ${result.secrets_blocked} secret(s) detected — review your files`);
+      notify(`LidPush — ${tr("push_success")}`, `${result.files_pushed} files pushed to GitHub`);
+      loadHistory();
+    } else if (result.error && !isForcePushError(result.error)) {
+      addLog(`✗ ${tr("push_failed")}: ${result.error}`);
+      notify(`LidPush — ${tr("push_failed")}`, result.error ?? "");
+    }
+  };
+
+  if (!authChecked) return (
+    <div style={{ width: "100%", height: "100%", background: "var(--bg)", display: "flex", flexDirection: "column" }}>
+      <Titlebar lang={lang} onLangChange={setLang} user={null} onLogout={() => {}} t={tr} onShowHelp={() => {}} />
+      <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <RefreshCw size={20} className="spinner" color="var(--accent)" />
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "var(--bg)" }}>
+      <Titlebar lang={lang} onLangChange={setLang} user={user} onLogout={handleLogout} t={tr} onShowHelp={() => setShowHelp(true)} />
+
+      {showHelp && (
+        <HelpModal onClose={() => setShowHelp(false)} tr={tr} />
+      )}
+
+      {!authed ? (
+        showWorkspaceSelect && user ? (
+          <WorkspaceSelectScreen
+            user={user}
+            orgs={orgs}
+            orgsLoading={orgsLoading}
+            tr={tr}
+            onSelect={(ws) => {
+              setCurrentWorkspace(ws);
+              setAuthed(true);
+              setShowWorkspaceSelect(false);
+            }}
+          />
+        ) : (
+          <AuthScreen onAuth={handleAuth} tr={tr} />
+        )
+      ) : (
+        <div style={{ flex: 1, display: "flex", overflow: "hidden" }}>
+          <Sidebar
+            repos={repos}
+            loading={reposLoading}
+            selected={selectedRepo}
+            onSelect={setSelectedRepo}
+            tr={tr}
+            user={user}
+            orgs={orgs}
+            currentWorkspace={currentWorkspace}
+            onWorkspaceChange={(ws) => {
+              setCurrentWorkspace(ws);
+              setSelectedRepo(null);
+            }}
+            visibilityFilter={visibilityFilter}
+            setVisibilityFilter={setVisibilityFilter}
+            sourceFilter={sourceFilter}
+            setSourceFilter={setSourceFilter}
+            repoPage={repoPage}
+            hasMoreRepos={hasMoreRepos}
+            loadingMore={loadingMore}
+            onLoadMore={() => loadRepos(repoPage + 1)}
+          />
+          <MainPanel
+            repo={selectedRepo}
+            tr={tr}
+            onPushComplete={handlePushComplete}
+            onPushLog={addLog}
+            onShowHelp={() => setShowHelp(true)}
+           logs={logs}
+          />
+          <LogPanel
+            logs={logs}
+            history={history}
+            onClear={() => setLogs([])}
+            tr={tr}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
