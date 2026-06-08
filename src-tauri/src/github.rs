@@ -15,7 +15,20 @@ use crate::server::{AppState, verify_secret};
 use crate::cleaner;
 use crate::db;
 use crate::progress::{self, PushProgressPayload};
+use std::path::PathBuf;
 
+fn validate_local_path(path: &str) -> Result<PathBuf, String> {
+    let path_buf = PathBuf::from(path);
+    
+    if !path_buf.exists() {
+        return Err(format!("Path does not exist: {}", path));
+    }
+    
+    let canonical = path_buf.canonicalize()
+        .map_err(|e| format!("Invalid path: {}", e))?;
+    
+    Ok(canonical)
+}
 const CLIENT_ID: &str = "YOUR_GITHUB_CLIENT_ID";
 const REDIRECT_URI: &str = "http://localhost:52189/auth/callback";
 
@@ -82,7 +95,6 @@ pub struct PushResult {
     pub error: Option<String>,
 }
 
-// ========== دوال مساعدة جديدة ==========
 
 pub fn set_global_git_timeout() {
     std::env::set_var("GIT_HTTP_LOW_SPEED_LIMIT", "1000");
@@ -140,8 +152,6 @@ pub fn check_force_push_needed_simple(
     
     Ok(false)
 }
-
-// ========== باقي الدوال ==========
 
 pub async fn list_repos(
     State(_state): State<Arc<AppState>>,
@@ -397,10 +407,14 @@ pub async fn scan_project(
         return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "Unauthorized"}))).into_response();
     }
 
-    let local_path = req.local_path.clone();
+    let validated_path = match validate_local_path(&req.local_path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    
     let handle = state.handle.clone();
     let result = tokio::task::spawn_blocking(move || {
-        cleaner::scan_project(&local_path, Some(handle))
+        cleaner::scan_project(validated_path.to_str().unwrap_or(""), Some(handle))
     }).await;
 
     match result {
@@ -645,7 +659,8 @@ fn do_push(
     preview_total_mb: u32,
     preview_clean_mb: u32,
 ) -> Result<PushResult, String> {
-    let path = std::path::Path::new(local_path);
+    let validated_path = validate_local_path(local_path)?;
+    let path = validated_path.as_path(); 
     if !path.exists() {
         return Err("Local path does not exist".to_string());
     }
@@ -664,7 +679,6 @@ fn do_push(
         file: String::new(),
     });
 
-    // استخدم الدالة الجديدة للتحقق من force push
     match check_force_push_needed_simple(path, repo_full_name, token, force) {
         Ok(needs_force) => {
             if needs_force && !force {
