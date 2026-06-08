@@ -68,9 +68,6 @@ pub async fn get_oauth_url(
     }))
 }
 
-
-
-
 pub async fn oauth_callback(
     State(state): State<Arc<AppState>>,
     Query(params): Query<CallbackParams>,
@@ -120,27 +117,51 @@ pub async fn oauth_callback(
 
     store_token(&token);
 
-    let user = fetch_github_user(&token).await;
-    if let Some(u) = &user {
+    let mut user = fetch_github_user(&token).await;
+    if let Some(ref mut u) = user {
+        if u.email.is_none() {
+            u.email = fetch_user_email(&token).await;
+        }
         let _ = crate::db::save_user(u).await;
     }
 
     axum::response::Html(success_page(user.as_ref())).into_response()
 }
-
+pub async fn fetch_user_email(token: &str) -> Option<String> {
+    let client = reqwest::Client::new();
+    let emails: Vec<serde_json::Value> = client
+        .get("https://api.github.com/user/emails")
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "LidPush/1.0")
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    
+    emails.iter()
+        .find(|e| e["primary"].as_bool().unwrap_or(false))
+        .and_then(|e| e["email"].as_str().map(String::from))
+}
 pub async fn auth_status(
     State(_state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let token = get_stored_token();
     match token {
         Some(t) => {
-            let user = fetch_github_user(&t).await;
+            let mut user = fetch_github_user(&t).await;  
+            if let Some(ref mut u) = user {
+                if u.email.is_none() {
+                    u.email = fetch_user_email(&t).await;  
+                    let _ = crate::db::save_user(u).await;  
+                }
+            }
             Json(AuthStatus { authenticated: user.is_some(), user })
         }
         None => Json(AuthStatus { authenticated: false, user: None }),
     }
 }
-
 pub async fn logout(
     State(_state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
