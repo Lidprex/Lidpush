@@ -107,65 +107,64 @@ pub async fn save_push_record(
 }
 
 pub async fn get_push_history(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let token = crate::github::get_stored_token();
+    
     let github_id = match token {
         Some(t) => {
-            if let Some(user) = crate::auth::fetch_github_user(&t).await {
-                Some(user.id)
-            } else {
-                None
+            match crate::auth::fetch_github_user(&t).await {
+                Some(user) => user.id, 
+                None => {
+                    return (StatusCode::UNAUTHORIZED, 
+                        Json(serde_json::json!({"error": "Invalid token"})))
+                        .into_response();
+                }
             }
         }
-        None => None,
+        None => {
+            return (StatusCode::UNAUTHORIZED, 
+                Json(serde_json::json!({"error": "Not authenticated"})))
+                .into_response();
+        }
     };
 
-    match fetch_history(github_id).await {
+    match fetch_history(github_id).await {  
         Ok(records) => (StatusCode::OK, Json(serde_json::json!({ "history": records }))).into_response(),
         Err(e) => {
             log::error!("Failed to fetch push history: {}", e);
-            (StatusCode::OK, Json(serde_json::json!({ "history": [] }))).into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response()
         }
     }
 }
 
-
-async fn fetch_history(github_id: Option<i64>) -> Result<Vec<PushRecord>, String> {
+async fn fetch_history(github_id: i64) -> Result<Vec<PushRecord>, String> {  
     let client = get_client().await?;
-    let rows = if let Some(gid) = github_id {
-        client.query(
-            "SELECT id::BIGINT, repo_name, repo_url, is_private, files_pushed, files_cleaned, secrets_blocked, total_size_mb, clean_size_mb, lines_of_code, created_at::text
-             FROM pushes
-             WHERE github_id = $1 OR github_id IS NULL
-             ORDER BY created_at DESC LIMIT 50",
-            &[&gid],
-        ).await.map_err(|e| e.to_string())?
-    } else {
-        client.query(
-            "SELECT id::BIGINT, repo_name, repo_url, is_private, files_pushed, files_cleaned, secrets_blocked, total_size_mb, clean_size_mb, lines_of_code, created_at::text
-             FROM pushes ORDER BY created_at DESC LIMIT 50",
-            &[],
-        ).await.map_err(|e| e.to_string())?
-    };
-
+    let rows = client.query(
+        "SELECT id::BIGINT, repo_name, repo_url, is_private, files_pushed, files_cleaned, secrets_blocked, total_size_mb, clean_size_mb, lines_of_code, created_at::text
+         FROM pushes
+         WHERE github_id = $1
+         ORDER BY created_at DESC LIMIT 50",
+        &[&github_id],
+    ).await.map_err(|e| e.to_string())?;
+    
+    // باقي الكود نفس ما هو
     let records = rows.iter().map(|row| PushRecord {
-        id:               row.get(0),
-        repo_name:        row.get(1),
-        repo_url:         row.get(2),
-        is_private:       row.get(3),
-        files_pushed:     row.get(4),
-        files_cleaned:    row.get(5),
-        secrets_blocked:  row.get(6),
-        total_size_mb:    row.get(7),
-        clean_size_mb:    row.get(8),
-        lines_of_code:    row.get(9),
-        created_at:       row.get(10),
+        id: row.get(0),
+        repo_name: row.get(1),
+        repo_url: row.get(2),
+        is_private: row.get(3),
+        files_pushed: row.get(4),
+        files_cleaned: row.get(5),
+        secrets_blocked: row.get(6),
+        total_size_mb: row.get(7),
+        clean_size_mb: row.get(8),
+        lines_of_code: row.get(9),
+        created_at: row.get(10),
     }).collect();
-
+    
     Ok(records)
 }
-
 
 async fn get_client() -> Result<tokio_postgres::Client, String> {
     let connector = native_tls::TlsConnector::builder()
