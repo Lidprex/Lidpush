@@ -8,7 +8,7 @@ A desktop tool for pushing local projects to GitHub — cleanly, without the jun
 ...
 
 Built by [Lidprex Labs](https://lidprex-labs.onrender.com).
-Parent Company [Lidprex Labs](https://lidprex.onrender.com).
+Parent Company [Lidprex ](https://lidprex.onrender.com).
 
 ---
 
