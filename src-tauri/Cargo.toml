@@ -1,6 +1,6 @@
 [package]
 name = "lidpush"
-version = "1.0.0"
+version = "2.0.0"
 description = "LidPush — Smart GitHub Sync by Lidprex Labs"
 authors = ["Lidprex Labs"]
 edition = "2021"
@@ -11,10 +11,19 @@ tauri = { version = "2", features = [] }
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
+# Deep links: the site opens lidpush:// which asks the browser/OS for
+# permission, then delivers the URL to the running app instance.
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+url = "2"
 
 # HTTP & Network - أبسط نسخة بدون تعقيدات
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "multipart", "blocking"] }
 git2 = { version = "0.19", features = ["https"] }
+
+# Archive packaging (clean project → tar.gz uploaded to the backend)
+tar = "0.4"
+flate2 = "1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
