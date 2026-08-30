@@ -19,16 +19,42 @@
 mod server;
 mod github;
 mod cleaner;
-mod db;
 mod auth;
 mod progress;
 
-use tauri::Manager;
+use tauri::{Manager, Emitter};
 use once_cell::sync::OnceCell;
 use rand::Rng;
 
 pub static SERVER_PORT: OnceCell<u16> = OnceCell::new();
 pub static APP_SECRET:  OnceCell<String> = OnceCell::new();
+pub static SITE_URL:    OnceCell<String> = OnceCell::new();
+
+fn resolve_backend_url() -> String {
+    let default = if cfg!(debug_assertions) {
+        "http://localhost:8080"
+    } else {
+        "https://api-lidpush.onrender.com"
+    };
+    std::env::var("LIDPUSH_BACKEND_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn resolve_site_url() -> String {
+    let default = if cfg!(debug_assertions) {
+        "http://localhost:5500"
+    } else {
+        "https://lidpush.onrender.com"
+    };
+    std::env::var("LIDPUSH_SITE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
 
 fn main() {
     env_logger::init();
@@ -39,8 +65,13 @@ fn main() {
     SERVER_PORT.set(port).unwrap();
     let secret = uuid::Uuid::new_v4().to_string().replace("-", "");
     APP_SECRET.set(secret.clone()).unwrap();
+    SITE_URL.set(resolve_site_url()).unwrap();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = app;
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -53,6 +84,28 @@ fn main() {
                 server::start(port, secret, handle).await;
             });
 
+
+            use tauri_plugin_deep_link::DeepLinkExt;
+            let backend_url = resolve_backend_url();
+            let app_handle = app.handle().clone();
+
+            let _ = app_handle.deep_link().register_all();
+
+
+            if let Ok(urls) = app.handle().deep_link().get_current() {
+                for url in urls.unwrap_or_default() {
+                    process_deep_link(&app_handle, &backend_url, &url);
+                }
+            }
+
+            app.deep_link().on_open_url(move |event| {
+                let app = app_handle.clone();
+                let backend = backend_url.clone();
+                for url in event.urls() {
+                    process_deep_link(&app, &backend, &url);
+                }
+            });
+
             log::info!("LidPush started — internal server on :{}", port);
             Ok(())
         })
@@ -62,6 +115,68 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LidPush");
+}
+
+fn process_deep_link(app: &tauri::AppHandle, backend_url: &str, url: &url::Url) {
+    if url.scheme() != "lidpush" {
+        return;
+    }
+    let mut params = url.query_pairs();
+    let has_code = params.any(|(k, _)| k == "code");
+    if !has_code {
+        // No login code — just focus the existing window.
+        log::info!("Deep link received (no code): {} → focus window", url);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        return;
+    }
+    let code = url
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned());
+    let Some(code) = code else { return };
+    let app2 = app.clone();
+    let backend2 = backend_url.to_string();
+    tauri::async_runtime::spawn(async move {
+        match exchange_deep_link(&backend2, &code).await {
+            Ok(username) => {
+                log::info!("Deep link login OK as {}", username);
+                let _ = app2.emit("lidpush-auth-complete", username);
+                if let Some(win) = app2.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+            Err(e) => {
+                log::error!("Deep link exchange failed: {}", e);
+                let _ = app2.emit("lidpush-auth-placeholder", true);
+            }
+        }
+    });
+}
+
+async fn exchange_deep_link(backend_url: &str, code: &str) -> Result<String, String> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/api/auth/app_token", backend_url))
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach backend: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("backend returned HTTP {}", resp.status().as_u16()));
+    }
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad backend response: {}", e))?;
+    let token = payload["appToken"]
+        .as_str()
+        .ok_or_else(|| "missing appToken".to_string())?;
+    crate::github::store_token(token);
+    Ok(payload["user"]["username"].as_str().unwrap_or("Developer").to_string())
 }
 
 #[tauri::command]
