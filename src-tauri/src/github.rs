@@ -1,62 +1,36 @@
-// LidPush — Smart GitHub Sync
-// Copyright (C) 2026 Lidprex Labs
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-//
-// SPDX-License-Identifier: Apache-2.0
-
-// Remote GitHub operations (repos/orgs/upload): pushes are done locally with
-// git2 straight to GitHub using a one-time token issued by the backend. The
-// backend records the activity and protects the real GitHub App secrets; no
-// GitHub credentials ever live on this machine.
-
 use axum::{
     extract::{State, Query, Json},
     response::IntoResponse,
-    http::{StatusCode, HeaderMap},
+    http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::str::FromStr;
+use base64::{Engine as _, engine::general_purpose};
+use sha2::{Sha256, Digest};
+use rand::Rng;
 
 use crate::server::{AppState, verify_secret};
 use crate::cleaner;
+use crate::db;
 use crate::progress::{self, PushProgressPayload};
 use std::path::PathBuf;
 
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
 fn validate_local_path(path: &str) -> Result<PathBuf, String> {
     let path_buf = PathBuf::from(path);
-
+    
     if !path_buf.exists() {
         return Err(format!("Path does not exist: {}", path));
     }
-
-    let canonical = path_buf
-        .canonicalize()
+    
+    let canonical = path_buf.canonicalize()
         .map_err(|e| format!("Invalid path: {}", e))?;
-
+    
     Ok(canonical)
 }
-
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
+const CLIENT_ID: &str = "YOUR_GITHUB_CLIENT_ID";
+const REDIRECT_URI: &str = "http://localhost:52189/auth/callback";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct GitHubUser {
@@ -67,15 +41,29 @@ pub struct GitHubUser {
     pub email: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Repo {
+    pub id: i64,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub private: bool,
+    pub html_url: String,
+    pub updated_at: String,
+    pub language: Option<String>,
+    pub stargazers_count: u32,
+    pub default_branch: String,
+}
+
 #[derive(Deserialize)]
-pub struct UploadRequest {
-    pub repo_full_name: String,
+pub struct PushRequest {
+    pub secret: String,
+    pub repo_full_name: String,  
     pub local_path: String,
     pub commit_message: Option<String>,
-    pub upload_mode: Option<String>,
-    #[serde(default)]
+    pub clean_before_push: bool,
+    pub is_private: Option<bool>,
     pub force_push: Option<bool>,
-    pub keep_files: Option<Vec<String>>,
     pub preview_secrets: Option<u32>,
     pub preview_lines_of_code: Option<u32>,
     pub preview_total_size_mb: Option<u32>,
@@ -83,14 +71,13 @@ pub struct UploadRequest {
 }
 
 #[derive(Deserialize)]
-pub struct ScanRequest {
+pub struct CancelPushRequest {
     pub secret: String,
-    pub local_path: String,
-    pub keep_files: Option<Vec<String>>,
+    pub repo_full_name: String,
 }
 
 #[derive(Deserialize)]
-pub struct ListFilesRequest {
+pub struct ScanRequest {
     pub secret: String,
     pub local_path: String,
 }
@@ -108,366 +95,512 @@ pub struct PushResult {
     pub error: Option<String>,
 }
 
-fn push_error(msg: &str) -> axum::response::Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        axum::Json(PushResult {
-            success: false,
-            files_pushed: 0,
-            files_cleaned: 0,
-            secrets_blocked: 0,
-            total_size_mb: 0,
-            clean_size_mb: 0,
-            lines_of_code: 0,
-            commit_sha: None,
-            error: Some(msg.to_string()),
-        }),
-    )
-        .into_response()
+
+pub fn set_global_git_timeout() {
+    std::env::set_var("GIT_HTTP_LOW_SPEED_LIMIT", "1000");
+    std::env::set_var("GIT_HTTP_LOW_SPEED_TIME", "600");
 }
 
-fn push_unauthorized(msg: &str) -> axum::response::Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        axum::Json(PushResult {
-            success: false,
-            files_pushed: 0,
-            files_cleaned: 0,
-            secrets_blocked: 0,
-            total_size_mb: 0,
-            clean_size_mb: 0,
-            lines_of_code: 0,
-            commit_sha: None,
-            error: Some(msg.to_string()),
-        }),
-    )
-        .into_response()
+
+pub fn check_force_push_needed_simple(
+    local_path: &std::path::Path,
+    repo_full_name: &str,
+    token: &str,
+    force: bool,
+) -> Result<bool, String> {
+    if force {
+        return Ok(false);
+    }
+
+    let remote_sha = match get_remote_main_sha(repo_full_name, token) {
+        Some(s) => s,
+        None => return Ok(false),
+    };
+
+    let local_sha = if local_path.join(".git").exists() {
+        use git2::Repository;
+        Repository::open(local_path).ok().and_then(|repo| {
+            repo.head().ok().and_then(|head| head.target().map(|o| o.to_string()))
+        })
+    } else {
+        return Ok(false);
+    };
+
+    let Some(local) = local_sha else { return Ok(false); };
+    
+    if remote_sha == local {
+        return Ok(false);
+    }
+    
+    use git2::Repository;
+    let repo = Repository::open(local_path).map_err(|e| e.to_string())?;
+    let remote_oid = git2::Oid::from_str(&remote_sha).map_err(|e| e.to_string())?;
+    let local_oid = git2::Oid::from_str(&local).map_err(|e| e.to_string())?;
+    
+    let remote_commit = repo.find_commit(remote_oid).ok();
+    let local_commit = repo.find_commit(local_oid).ok();
+    
+    if let (Some(r), Some(l)) = (remote_commit, local_commit) {
+        if let Ok(base) = repo.merge_base(r.id(), l.id()) {
+            if base == l.id() {
+                return Ok(true);
+            }
+        }
+    } else if repo.find_commit(remote_oid).is_err() {
+        return Ok(true);
+    }
+    
+    Ok(false)
 }
 
-async fn relay(resp: Result<reqwest::Response, reqwest::Error>) -> axum::response::Response {
-    match resp {
+pub async fn list_repos(
+    State(_state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let token = match get_stored_token() {
+        Some(t) => t,
+        None => return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "not authenticated"}))).into_response(),
+    };
+
+    let page = params.get("page").cloned().unwrap_or_else(|| "1".to_string());
+    let per_page = params.get("per_page").cloned().unwrap_or_else(|| "30".to_string());
+    let visibility = params.get("visibility").cloned().unwrap_or_else(|| "all".to_string());
+    let affiliation = params.get("affiliation").cloned().unwrap_or_else(|| "owner,collaborator".to_string());
+    let org = params.get("org").cloned();
+
+    let url = if let Some(org_name) = org {
+        if !org_name.trim().is_empty() {
+            let org_type = match visibility.as_str() {
+                "public" => "public",
+                "private" => "private",
+                _ => "all",
+            };
+            format!(
+                "https://api.github.com/orgs/{}/repos?sort=updated&per_page={}&page={}&type={}",
+                org_name, per_page, page, org_type
+            )
+        } else {
+            format!(
+                "https://api.github.com/user/repos?sort=updated&per_page={}&page={}&visibility={}&affiliation={}",
+                per_page, page, visibility, affiliation
+            )
+        }
+    } else {
+        format!(
+            "https://api.github.com/user/repos?sort=updated&per_page={}&page={}&visibility={}&affiliation={}",
+            per_page, page, visibility, affiliation
+        )
+    };
+
+    let client = reqwest::Client::new();
+    let res = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "LidPush/1.0")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await;
+
+    match res {
+        Ok(r) if r.status().is_success() => {
+            let repos: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+            (StatusCode::OK, axum::Json(serde_json::json!({"repos": repos}))).into_response()
+        }
         Ok(r) => {
             let status = r.status().as_u16();
-            let body: serde_json::Value = r
-                .json()
-                .await
-                .unwrap_or_else(|_| serde_json::json!({ "error": "bad upstream response" }));
-            (
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                axum::Json(body),
-            )
-                .into_response()
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+             axum::Json(serde_json::json!({"error": "GitHub API error"}))).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            axum::Json(serde_json::json!({ "error": format!("Backend unreachable: {}", e) })),
-        )
-            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR,
+                   axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }
 
-
-pub async fn list_repos(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
-    };
-    relay(
-        http_client()
-            .get(format!("{}/api/github/repos", state.backend_url))
-            .bearer_auth(token)
-            .query(&build_gh_query(&params))
-            .send()
-            .await,
-    )
-    .await
-}
-
 pub async fn list_orgs(
-    State(state): State<Arc<AppState>>,
+    State(_state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+    let token = match get_stored_token() {
+        Some(t) => t,
+        None => return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "not authenticated"}))).into_response(),
     };
-    relay(
-        http_client()
-            .get(format!("{}/api/github/orgs", state.backend_url))
-            .bearer_auth(token)
-            .send()
-            .await,
-    )
-    .await
+
+    let client = reqwest::Client::new();
+    let res = client
+        .get("https://api.github.com/user/orgs")
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "LidPush/1.0")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await;
+
+    match res {
+        Ok(r) if r.status().is_success() => {
+            let orgs: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+            (StatusCode::OK, axum::Json(serde_json::json!({"orgs": orgs}))).into_response()
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+             axum::Json(serde_json::json!({"error": "GitHub API error"}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR,
+                   axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 pub async fn get_repo(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+    let full_name = match params.get("full_name") {
+        Some(n) => n.clone(),
+        None => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": "missing full_name"}))).into_response(),
     };
-    let full_name = params.get("full_name").cloned().unwrap_or_default();
-    relay(
-        http_client()
-            .get(format!("{}/api/github/repo", state.backend_url))
-            .bearer_auth(token)
-            .query(&[("full_name", full_name)])
-            .send()
-            .await,
-    )
-    .await
-}
 
-
-pub async fn push_history(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+    let token = match get_stored_token() {
+        Some(t) => t,
+        None => return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "not authenticated"}))).into_response(),
     };
-    relay(
-        http_client()
-            .get(format!("{}/api/push/history", state.backend_url))
-            .bearer_auth(token)
-            .send()
-            .await,
-    )
-    .await
-}
 
-fn build_gh_query(params: &HashMap<String, String>) -> Vec<(&str, &str)> {
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    for key in ["org", "visibility", "affiliation", "type", "page", "per_page"] {
-        if let Some(v) = params.get(key) {
-            if !v.trim().is_empty() {
-                out.push((key, v.trim()));
-            }
+    let client = reqwest::Client::new();
+    let url = format!("https://api.github.com/repos/{}", full_name);
+    let res = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "LidPush/1.0")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await;
+
+    match res {
+        Ok(r) if r.status().is_success() => {
+            let repo: serde_json::Value = r.json().await.unwrap_or_default();
+            (StatusCode::OK, axum::Json(repo)).into_response()
         }
+        _ => (StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({"error": "failed"}))).into_response(),
     }
-    out
 }
 
+pub async fn push_project(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PushRequest>,
+) -> impl IntoResponse {
+    if req.secret != *state.secret {
+        return (StatusCode::FORBIDDEN, axum::Json(PushResult {
+            success: false,
+            files_pushed: 0,
+            files_cleaned: 0,
+            secrets_blocked: 0,
+            total_size_mb: 0,
+            clean_size_mb: 0,
+            lines_of_code: 0,
+            commit_sha: None,
+            error: Some("Unauthorized".to_string()),
+        })).into_response();
+    }
+
+    let token = match get_stored_token() {
+        Some(t) => t,
+        None => return (StatusCode::UNAUTHORIZED, axum::Json(PushResult {
+            success: false, files_pushed: 0, files_cleaned: 0,
+            secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: None,
+            error: Some("Not authenticated".to_string()),
+        })).into_response(),
+    };
+
+    let user = crate::auth::fetch_github_user(&token).await;
+    let github_id = user.as_ref().map(|u| u.id);
+    let local_path = req.local_path.clone();
+    let repo_full_name = req.repo_full_name.clone();
+    let commit_msg = req.commit_message.clone()
+        .unwrap_or_else(|| "Update via LidPush".to_string());
+    let clean = req.clean_before_push;
+    let is_private = req.is_private.unwrap_or(false);
+    let force = req.force_push.unwrap_or(false);
+    let preview_secrets = req.preview_secrets.unwrap_or(0);
+    let preview_loc = req.preview_lines_of_code.unwrap_or(0);
+    let preview_total_mb = req.preview_total_size_mb.unwrap_or(0);
+    let preview_clean_mb = req.preview_clean_size_mb.unwrap_or(0);
+    let app_handle = state.handle.clone();
+
+    {
+        let mut active = state.active_pushes.lock().unwrap();
+        active.insert(repo_full_name.clone());
+    }
+
+    let repo_full_name_clone = repo_full_name.clone();
+    let cancelled_pushes_clone = state.cancelled_pushes.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        do_push(
+            &local_path,
+            &repo_full_name_clone,
+            &token,
+            &commit_msg,
+            clean,
+            user,
+            force,
+            cancelled_pushes_clone,
+            Some(app_handle),
+            preview_secrets,
+            preview_loc,
+            preview_total_mb,
+            preview_clean_mb,
+        )
+    }).await;
+
+    {
+        let mut active = state.active_pushes.lock().unwrap();
+        active.remove(&repo_full_name);
+        let mut cancelled = state.cancelled_pushes.lock().unwrap();
+        cancelled.remove(&repo_full_name);
+    }
+
+    match result {
+        Ok(Ok(r)) => {
+            match db::save_push_record(
+                r.files_pushed,
+                r.files_cleaned,
+                r.secrets_blocked,
+                &repo_full_name,
+                &format!("https://github.com/{}", repo_full_name),
+                is_private,
+                r.total_size_mb,
+                r.clean_size_mb,
+                r.lines_of_code,
+                github_id,
+            ).await {
+                Ok(()) => log::info!("Push record saved to database for {}", repo_full_name),
+                Err(e) => log::error!("Failed to save push record: {}", e),
+            }
+            (StatusCode::OK, axum::Json(r)).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(PushResult {
+            success: false, files_pushed: 0, files_cleaned: 0,
+            secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: None, error: Some(e),
+        })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(PushResult {
+            success: false, files_pushed: 0, files_cleaned: 0,
+            secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: None, error: Some(e.to_string()),
+        })).into_response(),
+    }
+}
+
+pub async fn cancel_push(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CancelPushRequest>,
+) -> impl IntoResponse {
+    if req.secret != state.secret {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+
+    let mut cancelled = state.cancelled_pushes.lock().unwrap();
+    cancelled.insert(req.repo_full_name.clone());
+
+    (StatusCode::OK, "Cancelled").into_response()
+}
 
 pub async fn scan_project(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ScanRequest>,
 ) -> impl IntoResponse {
     if req.secret != *state.secret {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({ "error": "Unauthorized" })),
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "Unauthorized"}))).into_response();
     }
 
     let validated_path = match validate_local_path(&req.local_path) {
         Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": e }))).into_response()
-        }
+        Err(e) => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e}))).into_response(),
     };
-
-    let keep: HashSet<String> = req.keep_files.unwrap_or_default().into_iter().collect();
+    
     let handle = state.handle.clone();
     let result = tokio::task::spawn_blocking(move || {
-        cleaner::scan_project(validated_path.to_str().unwrap_or(""), Some(handle), &keep)
-    })
-    .await;
+        cleaner::scan_project(validated_path.to_str().unwrap_or(""), Some(handle))
+    }).await;
 
     match result {
         Ok(stats) => (StatusCode::OK, axum::Json(stats)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
 }
 
-pub async fn list_push_files(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ListFilesRequest>,
-) -> impl IntoResponse {
-    if req.secret != *state.secret {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({ "error": "Unauthorized" })),
-        )
-            .into_response();
+fn get_remote_main_sha(repo_full_name: &str, token: &str) -> Option<String> {
+    let client = reqwest::blocking::Client::new();
+    let url = format!("https://api.github.com/repos/{}/git/ref/heads/main", repo_full_name);
+    let res = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "LidPush/1.0")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
     }
-
-    let validated_path = match validate_local_path(&req.local_path) {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": e }))).into_response()
-        }
-    };
-
-    let result = tokio::task::spawn_blocking(move || {
-        cleaner::list_project_files(validated_path.to_str().unwrap_or(""))
-    })
-    .await;
-
-    match result {
-        Ok(files) => (StatusCode::OK, axum::Json(files)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+    let json: serde_json::Value = res.json().ok()?;
+    json["object"]["sha"].as_str().map(String::from)
 }
 
-
-fn do_local_push(
-    src: &str,
+fn run_git_operations(
+    path: &std::path::Path,
     repo_full_name: &str,
-    default_branch: &str,
     token: &str,
     commit_msg: &str,
+    user: Option<GitHubUser>,
+    files_cleaned: u32,
+    secrets_blocked: u32,
     force: bool,
-    keep: &HashSet<String>,
-    preview_secrets: u32,
-    preview_loc: u32,
-    preview_total: u32,
-    preview_clean: u32,
-    user_name: &str,
-    user_email: &str,
-    handle: &Option<tauri::AppHandle>,
+    cancelled_pushes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    handle: Option<tauri::AppHandle>,
 ) -> Result<PushResult, String> {
-    use git2::{Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
-
-    let validated = validate_local_path(src)?;
-    let path = validated.as_path();
-    if !path.exists() {
-        return Err("Local path does not exist".to_string());
+    set_global_git_timeout();
+    
+    use git2::{Repository, Signature, PushOptions, RemoteCallbacks};
+    
+    if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+        return Err("Push cancelled by user".to_string());
     }
 
-    let folder_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("project");
+    progress::emit_log(&handle, "git", "Staging files for commit...");
+    progress::emit_progress(&handle, PushProgressPayload {
+        phase: "git".into(),
+        current: 0,
+        total: 100,
+        percent: 70,
+        message: "Staging files...".into(),
+        file: String::new(),
+    });
 
-    let work_dir = std::env::temp_dir().join(format!("{}_lidpush_push", folder_name));
-    if work_dir.exists() {
-        let _ = std::fs::remove_dir_all(&work_dir);
-    }
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("Failed to create work directory: {}", e))?;
-    let work_str = work_dir.to_str().ok_or("Invalid temp path")?.to_string();
-
-    progress::emit_log(handle, "git", "Preparing git working copy...");
-    let repo = Repository::init(&work_str).map_err(|e| e.to_string())?;
+    let repo = if path.join(".git").exists() {
+        Repository::open(path).map_err(|e| e.to_string())?
+    } else {
+        Repository::init(path).map_err(|e| e.to_string())?
+    };
 
     let remote_url = format!("https://github.com/{}.git", repo_full_name);
-    repo.remote_set_url("origin", &remote_url)
+    let _ = repo.remote_set_url("origin", &remote_url);
+    let mut remote = repo.find_remote("origin").map_err(|e| e.to_string())?;
+
+    let mut index = repo.index().map_err(|e| e.to_string())?;
+    index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
         .map_err(|e| e.to_string())?;
 
-    let remote_ref = format!("refs/remotes/origin/{}", default_branch);
-    let mut parent_oid: Option<git2::Oid> = None;
-
-    if !force {
-        let mut fetch_cb = RemoteCallbacks::new();
-        let token_fetch = token.to_string();
-        fetch_cb.credentials(move |_url, _username, _cred| {
-            Cred::userpass_plaintext("x-access-token", &token_fetch)
-        });
-        let mut fetch_opts = FetchOptions::new();
-        fetch_opts.remote_callbacks(fetch_cb);
-        let mut remote_fetch = repo.find_remote("origin").map_err(|e| e.to_string())?;
-        let fetch_spec = format!("{}:{}", default_branch, remote_ref);
-        if remote_fetch.fetch(&[&fetch_spec], Some(&mut fetch_opts), None).is_ok() {
-            if let Ok(oid) = repo.refname_to_id(&remote_ref) {
-                parent_oid = Some(oid);
-                let object = repo
-                    .find_object(oid, Some(git2::ObjectType::Any))
-                    .map_err(|e| e.to_string())?;
-                repo.checkout_tree(&object, None).map_err(|e| e.to_string())?;
-                repo.set_head(&remote_ref).map_err(|e| e.to_string())?;
+    let mut to_remove = Vec::new();
+    for i in 0..index.len() {
+        if let Some(entry) = index.get(i) {
+            let path_str = String::from_utf8_lossy(&entry.path);
+            let full_file_path = path.join(path_str.as_ref());
+            if !full_file_path.exists() {
+                to_remove.push(std::path::PathBuf::from(path_str.into_owned()));
             }
         }
     }
+    for p in to_remove {
+        let _ = index.remove(&p, 0);
+    }
 
-    progress::emit_log(handle, "preparing", "Packaging clean project...");
-    let skip_scan = preview_secrets > 0 && preview_loc > 0;
-    let (files_cleaned, secrets_blocked, loc, total_mb, clean_mb, copied) =
-        cleaner::copy_clean_project(
-            src,
-            &work_str,
-            handle.clone(),
-            skip_scan,
-            preview_secrets,
-            preview_loc,
-            keep,
-        )?;
-    let (lines_of_code, blocked) = if skip_scan {
-        (preview_loc, preview_secrets)
-    } else {
-        (loc, secrets_blocked)
-    };
-    let total_size_mb = if preview_total > 0 { preview_total } else { total_mb };
-    let clean_size_mb = if preview_clean > 0 { preview_clean } else { clean_mb };
-
-    progress::emit_log(handle, "git", "Staging files for commit...");
-    let mut index = repo.index().map_err(|e| e.to_string())?;
-    index
-        .add_all(["."].iter(), git2::IndexAddOption::DEFAULT, None)
-        .map_err(|e| e.to_string())?;
     index.write().map_err(|e| e.to_string())?;
 
-    let tree_oid = index.write_tree().map_err(|e| e.to_string())?;
-    let tree = repo.find_tree(tree_oid).map_err(|e| e.to_string())?;
+    let files_pushed = index.len() as u32;
 
-    let sig = Signature::now(user_name, user_email).map_err(|e| e.to_string())?;
-    let parent_commits: Vec<git2::Commit> = match parent_oid {
-        Some(oid) => repo.find_commit(oid).ok().into_iter().collect(),
-        None => vec![],
-    };
-    let parent_refs: Vec<&git2::Commit> = parent_commits.iter().collect();
-    let commit_oid = repo
-        .commit(Some("HEAD"), &sig, &sig, commit_msg, &tree, &parent_refs)
-        .map_err(|e| e.to_string())?;
-
-    let head = repo
-        .find_commit(commit_oid)
-        .and_then(|c| {
-            let _ = repo.branch(default_branch, &c, true);
-            repo.set_head(&format!("refs/heads/{}", default_branch))
-        })
-        .and_then(|_| repo.head())
-        .map_err(|e| e.to_string())?;
-
-    let commit_sha = head.target().map(|o| o.to_string()).unwrap_or_default();
-
-    progress::emit_log(handle, "pushing", "Uploading to GitHub (git2, local)...");
-    let mut callbacks = RemoteCallbacks::new();
-    let token_push = token.to_string();
-    callbacks.credentials(move |_url, _username, _cred| {
-        Cred::userpass_plaintext("x-access-token", &token_push)
+    progress::emit_log(&handle, "git", &format!("Committing {} files...", files_pushed));
+    progress::emit_progress(&handle, PushProgressPayload {
+        phase: "git".into(),
+        current: files_pushed as u64,
+        total: files_pushed as u64,
+        percent: 80,
+        message: format!("Committing {} files", files_pushed),
+        file: String::new(),
     });
-    let was_rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let rejected_flag = was_rejected.clone();
+
+    if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+        return Err("Push cancelled by user".to_string());
+    }
+
+    let oid = index.write_tree().map_err(|e| e.to_string())?;
+    let tree = repo.find_tree(oid).map_err(|e| e.to_string())?;
+
+    let sig_name = user.as_ref()
+        .and_then(|u| u.name.clone())
+        .unwrap_or_else(|| user.as_ref().map(|u| u.login.clone()).unwrap_or_else(|| "LidPush".to_string()));
+
+    let sig_email = user.as_ref()
+        .and_then(|u| u.email.clone())
+        .unwrap_or_else(|| user.as_ref().map(|u| format!("{}@users.noreply.github.com", u.login)).unwrap_or_else(|| "lidpush@lidprex.com".to_string()));
+
+    let sig = Signature::now(&sig_name, &sig_email)
+        .map_err(|e| e.to_string())?;
+
+    let commit_sha = match repo.head() {
+        Ok(head) => {
+            let parent = repo.find_commit(head.target().unwrap())
+                .map_err(|e| e.to_string())?;
+            let oid = repo.commit(Some("HEAD"), &sig, &sig, commit_msg, &tree, &[&parent])
+                .map_err(|e| e.to_string())?;
+            oid.to_string()
+        }
+        Err(_) => {
+            let oid = repo.commit(Some("HEAD"), &sig, &sig, commit_msg, &tree, &[])
+                .map_err(|e| e.to_string())?;
+            oid.to_string()
+        }
+    };
+
+    if let Ok(commit) = repo.head().and_then(|h| h.peel_to_commit()) {
+        let _ = repo.branch("main", &commit, true);
+        let _ = repo.set_head("refs/heads/main");
+    }
+
+    if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+        return Err("Push cancelled by user".to_string());
+    }
+
+    progress::emit_log(&handle, "pushing", "Uploading to GitHub...");
+    progress::emit_progress(&handle, PushProgressPayload {
+        phase: "pushing".into(),
+        current: 0,
+        total: 100,
+        percent: 85,
+        message: "Uploading to GitHub...".into(),
+        file: String::new(),
+    });
+
+    let token_clone = token.to_string();
+    let cancelled_pushes_clone1 = cancelled_pushes.clone();
+    let cancelled_pushes_clone2 = cancelled_pushes.clone();
+    let repo_name_clone1 = repo_full_name.to_string();
+    let repo_name_clone2 = repo_full_name.to_string();
+    let handle_clone = handle.clone();
+
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |_, _, _| {
+        if cancelled_pushes_clone1.lock().unwrap().contains(&repo_name_clone1) {
+            return Err(git2::Error::from_str("Push cancelled by user"));
+        }
+        git2::Cred::userpass_plaintext("x-access-token", &token_clone)
+    });
+
+    callbacks.transfer_progress(move |stats| {
+        let pct = if stats.total_objects() > 0 {
+            ((stats.received_objects() + stats.indexed_objects()) * 100 / stats.total_objects()).min(99) as u8
+        } else {
+            90
+        };
+        progress::emit_progress(&handle_clone, PushProgressPayload {
+            phase: "pushing".into(),
+            current: stats.received_objects() as u64,
+            total: stats.total_objects() as u64,
+            percent: pct.max(85),
+            message: format!("Uploading {}/{} objects", stats.received_objects(), stats.total_objects()),
+            file: String::new(),
+        });
+        true
+    });
+
     callbacks.push_update_reference(move |_, status| {
+        if cancelled_pushes_clone2.lock().unwrap().contains(&repo_name_clone2) {
+            return Err(git2::Error::from_str("Push cancelled by user"));
+        }
         if let Some(msg) = status {
-            rejected_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(git2::Error::from_str(msg));
         }
         Ok(())
@@ -475,29 +608,20 @@ fn do_local_push(
 
     let mut push_opts = PushOptions::new();
     push_opts.remote_callbacks(callbacks);
+    push_opts.packbuilder_parallelism(4);
 
-    let mut remote = repo.find_remote("origin").map_err(|e| e.to_string())?;
-    let force_prefix = if force { "+" } else { "" };
-    let refspec = format!("{force_prefix}refs/heads/{default_branch}:refs/heads/{default_branch}");
-    remote.push(&[&refspec], Some(&mut push_opts)).map_err(|e| {
-        if was_rejected.load(std::sync::atomic::Ordering::Relaxed) {
-            format!(
-                "Force Push Required: the remote repository has commits that are not present locally. {}",
-                e
-            )
-        } else {
-            format!("Push failed: {}", e)
-        }
-    })?;
+    let refspec = if force {
+        "+refs/heads/main:refs/heads/main"
+    } else {
+        "refs/heads/main:refs/heads/main"
+    };
 
-    let _ = std::fs::remove_dir_all(&work_dir);
+    remote.push(
+        &[refspec],
+        Some(&mut push_opts),
+    ).map_err(|e| format!("Push failed: {}", e))?;
 
-    progress::emit_log(
-        handle,
-        "pushing",
-        &format!("Successfully uploaded {} files", copied),
-    );
-    progress::emit_progress(handle, PushProgressPayload {
+    progress::emit_progress(&handle, PushProgressPayload {
         phase: "done".into(),
         current: 100,
         total: 100,
@@ -505,249 +629,164 @@ fn do_local_push(
         message: "Push complete!".into(),
         file: String::new(),
     });
+    progress::emit_log(&handle, "pushing", &format!("Successfully uploaded {} files", files_pushed));
 
     Ok(PushResult {
         success: true,
-        files_pushed: copied as u32,
+        files_pushed,
         files_cleaned,
-        secrets_blocked: blocked,
-        total_size_mb,
-        clean_size_mb,
-        lines_of_code,
+        secrets_blocked,
+        total_size_mb: 0,
+        clean_size_mb: 0,
+        lines_of_code: 0,
         commit_sha: Some(commit_sha),
         error: None,
     })
 }
 
-pub async fn upload_project(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<UploadRequest>,
-) -> impl IntoResponse {
-    if !verify_secret(&headers, &state.secret) {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(PushResult {
-                success: false,
-                files_pushed: 0,
-                files_cleaned: 0,
-                secrets_blocked: 0,
-                total_size_mb: 0,
-                clean_size_mb: 0,
-                lines_of_code: 0,
-                commit_sha: None,
-                error: Some("Unauthorized".to_string()),
-            }),
-        )
-            .into_response();
+fn do_push(
+    local_path: &str,
+    repo_full_name: &str,
+    token: &str,
+    commit_msg: &str,
+    clean: bool,
+    user: Option<GitHubUser>,
+    force: bool,
+    cancelled_pushes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    handle: Option<tauri::AppHandle>,
+    preview_secrets: u32,
+    preview_loc: u32,
+    preview_total_mb: u32,
+    preview_clean_mb: u32,
+) -> Result<PushResult, String> {
+    let validated_path = validate_local_path(local_path)?;
+    let path = validated_path.as_path(); 
+    if !path.exists() {
+        return Err("Local path does not exist".to_string());
     }
 
-    let Some(jwt) = get_stored_token() else {
-        return push_unauthorized("Not authenticated");
-    };
+    if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+        return Err("Push cancelled by user".to_string());
+    }
 
-    let prepare_resp = http_client()
-        .post(format!("{}/api/push/prepare", state.backend_url))
-        .bearer_auth(&jwt)
-        .json(&serde_json::json!({ "repo_full_name": req.repo_full_name }))
-        .send()
-        .await;
+    progress::emit_log(&handle, "preparing", &format!("Starting push to {}...", repo_full_name));
+    progress::emit_progress(&handle, PushProgressPayload {
+        phase: "preparing".into(),
+        current: 0,
+        total: 100,
+        percent: 2,
+        message: "Checking remote repository...".into(),
+        file: String::new(),
+    });
 
-    let prepared: serde_json::Value = match prepare_resp {
-        Ok(r) => {
-            let status = r.status().as_u16();
-            let body: serde_json::Value = r.json().await.unwrap_or_default();
-            if status == 401 {
-                delete_token();
-                return push_unauthorized("Session expired — please log in again");
+    match check_force_push_needed_simple(path, repo_full_name, token, force) {
+        Ok(needs_force) => {
+            if needs_force && !force {
+                progress::emit_alert(&handle, "force_push",
+                    "Force Push Required",
+                    "Remote has commits not present locally. Confirm to overwrite.");
+                return Err("FORCE_PUSH_REQUIRED".to_string());
             }
-            if status != 200 {
-                let msg = body["message"]
-                    .as_str()
-                    .or_else(|| body["error"].as_str())
-                    .unwrap_or(&format!("Backend refused the push (HTTP {})", status))
-                    .to_string();
-                return push_error(&msg);
-            }
-            body
         }
         Err(e) => {
-            return if e.is_timeout() {
-                push_error("Backend request timed out. Please try again.")
-            } else {
-                push_error(&format!("Backend unreachable: {}", e))
-            }
+            progress::emit_log(&handle, "warning", &format!("Could not check force push: {}", e));
         }
-    };
+    }
 
-    let gh_token = match prepared["token"].as_str() {
-        Some(t) => t.to_string(),
-        None => return push_error("Backend did not return a push token"),
-    };
-    let default_branch = prepared["default_branch"]
-        .as_str()
-        .unwrap_or("main")
-        .to_string();
-    let repo_url = prepared["repo_url"].as_str().unwrap_or("").to_string();
-    let is_private = prepared["is_private"].as_bool().unwrap_or(false);
-    let user_name = prepared["user_name"].as_str().unwrap_or("LidPush").to_string();
-    let user_email = prepared["user_email"]
-        .as_str()
-        .unwrap_or("lidpush@users.noreply.github.com")
-        .to_string();
+    if clean {
+        let folder_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project");
 
-    let repo_full_name = req.repo_full_name.clone();
-    let commit_message = req
-        .commit_message
-        .clone()
-        .unwrap_or_else(|| "Push via LidPush".to_string());
-    let upload_mode = req.upload_mode.clone().unwrap_or_else(|| "update".to_string());
-    let force = req.force_push.unwrap_or(false) || upload_mode == "replace";
-    let keep_vec = req.keep_files.clone().unwrap_or_default();
-    let keep: HashSet<String> = keep_vec.iter().cloned().collect();
-    let preview_secrets = req.preview_secrets.unwrap_or(0);
-    let preview_loc = req.preview_lines_of_code.unwrap_or(0);
-    let preview_total = req.preview_total_size_mb.unwrap_or(0);
-    let preview_clean = req.preview_clean_size_mb.unwrap_or(0);
-    let local_path = req.local_path.clone();
-    let repo_full_name_for_record = repo_full_name.clone();
-    let handle = state.handle.clone();
+        let temp_dir = std::env::temp_dir();
+        let cache_dir = temp_dir.join(format!("{}_lidpush_clean_chas", folder_name));
 
-    let pushed = tokio::task::spawn_blocking(move || {
-        do_local_push(
-            &local_path,
-            &repo_full_name,
-            &default_branch,
-            &gh_token,
-            &commit_message,
+        if cache_dir.exists() {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+        }
+        std::fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed to create cache directory: {}", e))?;
+
+        if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            return Err("Push cancelled by user".to_string());
+        }
+
+        let (files_cleaned, secrets_blocked, lines_of_code, total_size_mb, clean_size_mb, _clean_files) =
+            cleaner::copy_clean_project(
+                local_path,
+                cache_dir.to_str().unwrap_or(""),
+                handle.clone(),
+                true,
+                preview_secrets,
+                preview_loc,
+            )?;
+
+        let total_size_mb = if preview_total_mb > 0 { preview_total_mb } else { total_size_mb };
+        let clean_size_mb = if preview_clean_mb > 0 { preview_clean_mb } else { clean_size_mb };
+
+        if cancelled_pushes.lock().unwrap().contains(repo_full_name) {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            return Err("Push cancelled by user".to_string());
+        }
+
+        let mut res = run_git_operations(
+            &cache_dir,
+            repo_full_name,
+            token,
+            commit_msg,
+            user,
+            files_cleaned,
+            secrets_blocked,
             force,
-            &keep,
+            cancelled_pushes.clone(),
+            handle.clone(),
+        );
+
+        if let Ok(ref mut r) = res {
+            r.total_size_mb = total_size_mb;
+            r.clean_size_mb = clean_size_mb;
+            r.lines_of_code = lines_of_code;
+            r.secrets_blocked = secrets_blocked;
+        }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        res
+    } else {
+        let mut res = run_git_operations(
+            path,
+            repo_full_name,
+            token,
+            commit_msg,
+            user,
+            0,
             preview_secrets,
-            preview_loc,
-            preview_total,
-            preview_clean,
-            &user_name,
-            &user_email,
-            &Some(handle.clone()),
-        )
-    })
-    .await;
-
-    let result = match pushed {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return push_error(&e),
-        Err(e) => return push_error(&e.to_string()),
-    };
-
-    let report = http_client()
-        .post(format!("{}/api/push/record", state.backend_url))
-        .bearer_auth(&jwt)
-        .json(&serde_json::json!({
-            "repo_full_name": repo_full_name_for_record,
-            "repo_url": repo_url,
-            "is_private": is_private,
-            "files_pushed": result.files_pushed,
-            "files_cleaned": result.files_cleaned,
-            "secrets_blocked": result.secrets_blocked,
-            "total_size_mb": result.total_size_mb,
-            "clean_size_mb": result.clean_size_mb,
-            "lines_of_code": result.lines_of_code,
-            "upload_mode": upload_mode,
-        }))
-        .send()
-        .await;
-    match report {
-        Ok(r) if r.status().is_success() => {
-            log::info!("Push activity recorded for {}", repo_full_name_for_record);
+            force,
+            cancelled_pushes.clone(),
+            handle.clone(),
+        );
+        if let Ok(ref mut r) = res {
+            r.total_size_mb = preview_total_mb;
+            r.clean_size_mb = preview_total_mb;
+            r.lines_of_code = preview_loc;
+            r.secrets_blocked = preview_secrets;
         }
-        Ok(r) => log::error!(
-            "Failed to record push activity (HTTP {})",
-            r.status().as_u16()
-        ),
-        Err(e) => log::error!("Failed to record push activity: {}", e),
+        res
     }
-
-    (StatusCode::OK, axum::Json(result)).into_response()
-}
-
-pub async fn cancel_push() -> impl IntoResponse {
-    (StatusCode::OK, axum::Json(serde_json::json!({ "success": true }))).into_response()
-}
-
-
-fn token_file_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var("LOCALAPPDATA").ok();
-    #[cfg(not(windows))]
-    let base = std::env::var("XDG_DATA_HOME").ok();
-
-    let dir = match base {
-        Some(b) => PathBuf::from(b).join("LidPush"),
-        None => return None,
-    };
-    Some(dir.join("session.dat"))
-}
-
-const TOKEN_XOR_KEY: &[u8] = b"LidPushLocalSessionV1";
-
-fn obfuscate_token(data: &str) -> String {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    let bytes = data.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, b) in bytes.iter().enumerate() {
-        out.push(b ^ TOKEN_XOR_KEY[i % TOKEN_XOR_KEY.len()]);
-    }
-    STANDARD_NO_PAD.encode(out)
-}
-
-fn deobfuscate_token(data: &str) -> Option<String> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    let bytes = STANDARD_NO_PAD.decode(data.trim()).ok()?;
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, b) in bytes.iter().enumerate() {
-        out.push(b ^ TOKEN_XOR_KEY[i % TOKEN_XOR_KEY.len()]);
-    }
-    String::from_utf8(out).ok()
-}
-
-fn save_token_file(token: &str) {
-    if let Some(path) = token_file_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, obfuscate_token(token));
-    }
-}
-
-fn load_token_file() -> Option<String> {
-    let path = token_file_path()?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    deobfuscate_token(&raw)
 }
 
 pub fn store_token(token: &str) {
-    save_token_file(token);
-    if let Ok(entry) = keyring::Entry::new("lidpush", "app_token") {
-        let _ = entry.set_password(token);
-    }
+    let entry = keyring::Entry::new("lidpush", "github_token").unwrap();
+    let _ = entry.set_password(token);
 }
 
 pub fn get_stored_token() -> Option<String> {
-    if let Ok(entry) = keyring::Entry::new("lidpush", "app_token") {
-        if let Ok(t) = entry.get_password() {
-            if !t.is_empty() {
-                return Some(t);
-            }
-        }
-    }
-    load_token_file()
+    let entry = keyring::Entry::new("lidpush", "github_token").ok()?;
+    entry.get_password().ok()
 }
 
 pub fn delete_token() {
-    if let Ok(entry) = keyring::Entry::new("lidpush", "app_token") {
+    if let Ok(entry) = keyring::Entry::new("lidpush", "github_token") {
         let _ = entry.delete_password();
-    }
-    if let Some(path) = token_file_path() {
-        let _ = std::fs::remove_file(path);
     }
 }
