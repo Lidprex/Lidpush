@@ -1,36 +1,62 @@
+// LidPush — Smart GitHub Sync
+// Copyright (C) 2026 Lidprex Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
 use axum::{
     Router,
     routing::{get, post},
-    extract::{State, Json, Query},
-    http::{StatusCode, HeaderMap},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    middleware,
 };
 use tower_http::cors::{CorsLayer, Any};
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use crate::{github, cleaner, db, auth};
+use crate::{github, auth};
+
+pub const CALLBACK_PORT: u16 = 52189;
 
 #[derive(Clone)]
 pub struct AppState {
     pub secret: String,
     pub handle: AppHandle,
-    pub active_pushes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    pub cancelled_pushes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub backend_url: String,
+}
+
+fn resolve_backend_url() -> String {
+    let default = if cfg!(debug_assertions) {
+        "http://localhost:8080"
+    } else {
+        "https://api-lidpush.onrender.com"
+    };
+    std::env::var("LIDPUSH_BACKEND_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 pub async fn start(port: u16, secret: String, handle: AppHandle) {
-    if let Err(e) = db::init_db().await {
-        log::error!("Database initialization failed: {}", e);
-    }
+    let backend_url = resolve_backend_url();
+    log::info!("LidPush internal server on :{} — backend {}", port, backend_url);
 
     let state = Arc::new(AppState {
         secret,
         handle,
-        active_pushes: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        cancelled_pushes: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        backend_url,
     });
 
     let cors = CorsLayer::new()
@@ -38,7 +64,7 @@ pub async fn start(port: u16, secret: String, handle: AppHandle) {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let app = Router::new()
+    let app: Router = Router::new()
         .route("/auth/url",         get(auth::get_oauth_url))
         .route("/auth/callback",    get(auth::oauth_callback))
         .route("/auth/status",      get(auth::auth_status))
@@ -46,18 +72,32 @@ pub async fn start(port: u16, secret: String, handle: AppHandle) {
         .route("/github/repos",     get(github::list_repos))
         .route("/github/orgs",      get(github::list_orgs))
         .route("/github/repo",      get(github::get_repo))
-        .route("/push/start",       post(github::push_project))
+        .route("/push/upload",      post(github::upload_project))
         .route("/push/cancel",      post(github::cancel_push))
         .route("/push/scan",        post(github::scan_project))
-        .route("/push/history",     get(db::get_push_history))
+        .route("/push/files",       post(github::list_push_files))
+        .route("/push/history",     get(github::push_history))
         .route("/health",           get(health))
         .layer(cors)
         .with_state(state);
 
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    log::info!("Internal server listening on {}", addr);
-    axum::serve(listener, app).await.unwrap();
+    let main_addr = format!("127.0.0.1:{}", port);
+    let main_listener = tokio::net::TcpListener::bind(&main_addr).await.unwrap();
+    log::info!("Internal API listening on {}", main_addr);
+
+    if port == CALLBACK_PORT {
+        axum::serve(main_listener, app).await.unwrap();
+        return;
+    }
+
+    let callback_addr = format!("127.0.0.1:{}", CALLBACK_PORT);
+    let callback_listener = tokio::net::TcpListener::bind(&callback_addr).await.unwrap();
+    log::info!("OAuth callback listener on {}", callback_addr);
+
+    tokio::select! {
+        _ = axum::serve(main_listener, app.clone()) => {}
+        _ = axum::serve(callback_listener, app) => {}
+    }
 }
 
 async fn health() -> impl IntoResponse {

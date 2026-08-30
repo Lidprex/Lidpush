@@ -1,33 +1,48 @@
+// LidPush — Smart GitHub Sync
+// Copyright (C) 2026 Lidprex Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// OAuth is handled entirely by the backend, which owns the GitHub App
+// credentials. This module only relays the flow: open the backend URL,
+// exchange the one-time login code for an app token, and forward status
+// checks. No GitHub secrets exist in this binary.
+
 use axum::{
     extract::{State, Query},
-    response::{IntoResponse, Redirect},
-    http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::collections::HashMap;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Sha256, Digest};
-use rand::Rng;
-use once_cell::sync::OnceCell;
-use tauri::WebviewWindowBuilder;
-use crate::server::AppState;
-use std::sync::Mutex;
-static OAUTH_LOCK: Mutex<()> = Mutex::new(());
-use crate::github::{store_token, delete_token, get_stored_token, GitHubUser};
-const CLIENT_ID: &str = "YOUR_GITHUB_CLIENT_ID";
-const CLIENT_SECRET: &str = "YOUR_GITHUB_CLIENT_SECRET";
-static OAUTH_STATE: OnceCell<parking_lot::Mutex<Option<String>>> = OnceCell::new();
 
-fn get_state_store() -> &'static parking_lot::Mutex<Option<String>> {
-    OAUTH_STATE.get_or_init(|| parking_lot::Mutex::new(None))
+use crate::server::AppState;
+use crate::github::{store_token, delete_token, get_stored_token, GitHubUser};
+
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[derive(Deserialize)]
 pub struct CallbackParams {
     pub code: Option<String>,
-    pub state: Option<String>,
     pub error: Option<String>,
 }
 
@@ -40,30 +55,8 @@ pub struct AuthStatus {
 pub async fn get_oauth_url(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let _lock = OAUTH_LOCK.lock().unwrap();
-    
-    let oauth_state: String = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
-        .take(32)
-        .map(char::from)
-        .collect();
-
-    *get_state_store().lock() = Some(oauth_state.clone());
-
-    let port = crate::SERVER_PORT.get().copied().unwrap_or(52189);
-    let redirect_uri = format!("http://localhost:{}/auth/callback", port);
-
-    let url = format!(
-        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope=repo,user:email,read:org&state={}",
-        CLIENT_ID,
-        urlencoding::encode(&redirect_uri),
-        oauth_state
-    );
-
-    let _ = open::that(&url);
-
     Json(serde_json::json!({
-        "url": url,
+        "url": format!("{}/api/auth/github/start?desktop=1", state.backend_url),
         "message": "Browser opened for authentication"
     }))
 }
@@ -78,114 +71,144 @@ pub async fn oauth_callback(
 
     let code = match params.code {
         Some(c) => c,
-        None => return axum::response::Html(error_page("No authorization code received")).into_response(),
+        None => {
+            return axum::response::Html(error_page("No login code received")).into_response()
+        }
     };
 
-    let stored_state = get_state_store().lock().clone();
-    if stored_state.as_deref() != params.state.as_deref() {
-        return axum::response::Html(error_page("Invalid state — possible CSRF attack")).into_response();
-    }
-    *get_state_store().lock() = None;
-
-    let port = crate::SERVER_PORT.get().copied().unwrap_or(52189);
-    let redirect_uri = format!("http://localhost:{}/auth/callback", port);
-
-    let client = reqwest::Client::new();
-    let res = client
-        .post("https://github.com/login/oauth/access_token")
-        .header("Accept", "application/json")
-        .header("User-Agent", "LidPush/1.0")
-        .json(&serde_json::json!({
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-            "code": code,
-            "redirect_uri": redirect_uri
-        }))
+    let resp = http_client()
+        .post(format!("{}/api/auth/app_token", state.backend_url))
+        .json(&serde_json::json!({ "code": code }))
         .send()
         .await;
 
-    let token = match res {
-        Ok(r) => {
+    let username = match resp {
+        Ok(r) if r.status().is_success() => {
             let json: serde_json::Value = r.json().await.unwrap_or_default();
-            match json["access_token"].as_str() {
-                Some(t) => t.to_string(),
-                None => return axum::response::Html(error_page("Failed to get access token")).into_response(),
-            }
-        }
-        Err(e) => return axum::response::Html(error_page(&e.to_string())).into_response(),
-    };
-
-    store_token(&token);
-
-    let mut user = fetch_github_user(&token).await;
-    if let Some(ref mut u) = user {
-        if u.email.is_none() {
-            u.email = fetch_user_email(&token).await;
-        }
-        let _ = crate::db::save_user(u).await;
-    }
-
-    axum::response::Html(success_page(user.as_ref())).into_response()
-}
-pub async fn fetch_user_email(token: &str) -> Option<String> {
-    let client = reqwest::Client::new();
-    let emails: Vec<serde_json::Value> = client
-        .get("https://api.github.com/user/emails")
-        .header("Authorization", format!("Bearer {}", token))
-        .header("User-Agent", "LidPush/1.0")
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    
-    emails.iter()
-        .find(|e| e["primary"].as_bool().unwrap_or(false))
-        .and_then(|e| e["email"].as_str().map(String::from))
-}
-pub async fn auth_status(
-    State(_state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let token = get_stored_token();
-    match token {
-        Some(t) => {
-            let mut user = fetch_github_user(&t).await;  
-            if let Some(ref mut u) = user {
-                if u.email.is_none() {
-                    u.email = fetch_user_email(&t).await;  
-                    let _ = crate::db::save_user(u).await;  
+            match json["appToken"].as_str() {
+                Some(t) => {
+                    store_token(t);
+                    json["user"]["username"]
+                        .as_str()
+                        .unwrap_or("Developer")
+                        .to_string()
+                }
+                None => {
+                    return axum::response::Html(error_page("Failed to obtain app token"))
+                        .into_response()
                 }
             }
-            Json(AuthStatus { authenticated: user.is_some(), user })
         }
-        None => Json(AuthStatus { authenticated: false, user: None }),
+        Ok(r) => {
+            return axum::response::Html(error_page(&format!(
+                "Login failed (HTTP {})",
+                r.status().as_u16()
+            )))
+            .into_response()
+        }
+        Err(e) => {
+            return axum::response::Html(error_page(&format!(
+                "Cannot reach backend: {}",
+                e
+            )))
+            .into_response()
+        }
+    };
+
+    axum::response::Html(success_page(&username)).into_response()
+}
+
+pub async fn auth_status(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(token) = get_stored_token() else {
+        return Json(AuthStatus {
+            authenticated: false,
+            user: None,
+        })
+        .into_response();
+    };
+
+    let resp = http_client()
+        .get(format!("{}/api/auth/status", state.backend_url))
+        .bearer_auth(token)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            let json: serde_json::Value = r.json().await.unwrap_or_default();
+            if json["authenticated"].as_bool().unwrap_or(false) {
+                return Json(AuthStatus {
+                    authenticated: true,
+                    user: Some(build_user(&json["user"])),
+                })
+                .into_response();
+            }
+            delete_token();
+            Json(AuthStatus {
+                authenticated: false,
+                user: None,
+            })
+            .into_response()
+        }
+        Ok(r) if r.status().as_u16() == 401 => {
+            delete_token();
+            Json(AuthStatus {
+                authenticated: false,
+                user: None,
+            })
+            .into_response()
+        }
+        Ok(_) => Json(AuthStatus {
+            authenticated: false,
+            user: None,
+        })
+        .into_response(),
+        Err(_) => {
+            Json(AuthStatus {
+                authenticated: false,
+                user: None,
+            })
+            .into_response()
+        }
     }
 }
+
 pub async fn logout(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    if let Some(token) = get_stored_token() {
+        let _ = http_client()
+            .post(format!("{}/api/auth/logout", state.backend_url))
+            .bearer_auth(token)
+            .send()
+            .await;
+    }
     delete_token();
-    Json(serde_json::json!({"success": true}))
+    Json(serde_json::json!({ "success": true }))
 }
 
-pub async fn fetch_github_user(token: &str) -> Option<GitHubUser> {
-    let client = reqwest::Client::new();
-    client
-        .get("https://api.github.com/user")
-        .header("Authorization", format!("Bearer {}", token))
-        .header("User-Agent", "LidPush/1.0")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?
-        .json::<GitHubUser>()
-        .await
-        .ok()
+fn build_user(v: &serde_json::Value) -> GitHubUser {
+    GitHubUser {
+        id: v["githubId"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        login: v["username"].as_str().unwrap_or("").to_string(),
+        name: v["name"].as_str().map(String::from),
+        avatar_url: v["avatarUrl"].as_str().unwrap_or("").to_string(),
+        email: v["email"].as_str().map(String::from),
+    }
 }
 
-fn success_page(user: Option<&GitHubUser>) -> String {
-    let name = user.map(|u| u.login.as_str()).unwrap_or("Developer");
+fn success_page(username: &str) -> String {
+    let site = crate::SITE_URL.get().cloned().unwrap_or_else(|| "http://localhost:5500".to_string());
+    let redirect = format!(
+        "{}?auth=success&open=app&username={}",
+        site,
+        username.replace([' ', '#', '%', '?', '&'], "_")
+    );
     format!(r#"<!DOCTYPE html>
 <html>
 <head>
@@ -198,19 +221,17 @@ fn success_page(user: Option<&GitHubUser>) -> String {
   .icon {{ font-size: 48px; margin-bottom: 16px; }}
   h1 {{ font-size: 22px; margin-bottom: 8px; color: #38e5a0; }}
   p {{ color: #7a7aaa; font-size: 14px; }}
-  .close {{ margin-top: 24px; font-size: 12px; color: #50507a; }}
 </style>
 </head>
 <body>
 <div class="card">
   <div class="icon">✓</div>
   <h1>Welcome, {}!</h1>
-  <p>Authentication successful. You can close this window.</p>
-  <p class="close">This window will close automatically...</p>
+  <p>Authentication successful. Sending you to the main site…</p>
 </div>
-<script>setTimeout(() => window.close(), 2000);</script>
+<script>document.addEventListener("DOMContentLoaded", () => setTimeout(() => location.replace({:?}), 1500));</script>
 </body>
-</html>"#, name)
+</html>"#, username, redirect)
 }
 
 fn error_page(msg: &str) -> String {

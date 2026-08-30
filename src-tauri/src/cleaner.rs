@@ -43,6 +43,11 @@ static SKIP_FILES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     ].iter().cloned().collect()
 });
 
+fn is_skippable(name: &str, ext: &str, rel: &str, keep: &HashSet<String>) -> bool {
+    if keep.contains(name) || keep.contains(rel) { return false; }
+    SKIP_FILES.contains(name) || SKIP_EXTENSIONS.contains(ext)
+}
+
 static SECRET_PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     vec![
         ("GitHub Token",    Regex::new(r"ghp_[a-zA-Z0-9]{36}").unwrap()),
@@ -180,7 +185,7 @@ fn scan_secrets(path: &Path) -> (u32, u32) {
     (count, lines_of_code)
 }
 
-pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>) -> serde_json::Value {
+pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_files: &HashSet<String>) -> serde_json::Value {
     let path = Path::new(project_path);
     let mut total_files = 0u64;
     let mut clean_files = 0u64;
@@ -229,7 +234,12 @@ pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>) -> ser
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
 
-            let is_skipped = SKIP_FILES.contains(name) || SKIP_EXTENSIONS.contains(ext.as_str());
+            let rel = entry_path.strip_prefix(path)
+                .unwrap_or(entry_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            let is_skipped = is_skippable(name, &ext, &rel, keep_files);
 
             if is_skipped {
                 skipped_files += 1;
@@ -293,6 +303,7 @@ pub fn copy_clean_project(
     skip_secret_scan: bool,
     preview_secrets: u32,
     preview_loc: u32,
+    keep_files: &HashSet<String>,
 ) -> Result<(u32, u32, u32, u32, u32, u32), String> {
     use std::fs;
     let src = Path::new(src_path);
@@ -323,7 +334,11 @@ pub fn copy_clean_project(
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
-            if !SKIP_FILES.contains(name) && !SKIP_EXTENSIONS.contains(ext.as_str()) {
+            let rel = entry_path.strip_prefix(src)
+                .unwrap_or(entry_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !is_skippable(name, &ext, &rel, keep_files) {
                 total_to_copy += 1;
             }
         }
@@ -376,7 +391,10 @@ pub fn copy_clean_project(
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
 
-            if SKIP_FILES.contains(name) || SKIP_EXTENSIONS.contains(ext.as_str()) {
+            let rel_copy = entry_path.strip_prefix(src).map_err(|e| e.to_string())?;
+            let rel_str_copy = rel_copy.to_string_lossy().replace('\\', "/");
+
+            if is_skippable(name, &ext, &rel_str_copy, keep_files) {
                 files_cleaned += 1;
                 junk_skipped += 1;
                 if junk_skipped == 1 || junk_skipped % 25 == 0 {
@@ -436,4 +454,78 @@ pub fn copy_clean_project(
         (clean_size / 1_048_576) as u32,
         copied as u32,
     ))
+}
+
+pub fn copy_all_overlay(
+    src_path: &str,
+    dst_path: &str,
+    handle: Option<tauri::AppHandle>,
+) -> Result<u32, String> {
+    use std::fs;
+    let src = Path::new(src_path);
+    let dst = Path::new(dst_path);
+
+    if !src.exists() {
+        return Err("Source path does not exist".to_string());
+    }
+
+    fs::create_dir_all(dst).map_err(|e| format!("Failed to create destination folder: {}", e))?;
+
+    let mut copied = 0u32;
+    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+        let entry_path = entry.path();
+        let rel = entry_path.strip_prefix(src).unwrap_or(entry_path);
+        if entry.file_type().is_dir() {
+            let _ = fs::create_dir_all(dst.join(rel));
+        } else if entry.file_type().is_file() {
+            let dest_file = dst.join(rel);
+            if let Some(parent) = dest_file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::copy(entry_path, &dest_file).is_ok() {
+                copied += 1;
+            }
+            if copied % 5 == 0 {
+                progress::emit_log(&handle, "copying", &format!("Copied: {}", rel.to_string_lossy()));
+            }
+        }
+    }
+
+    Ok(copied)
+}
+
+pub fn list_project_files(project_path: &str) -> Vec<serde_json::Value> {
+    let root = Path::new(project_path).to_path_buf();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut it = WalkDir::new(&root).into_iter();
+
+    while out.len() < 5000 {
+        let entry = match it.next() {
+            None => break,
+            Some(Err(_)) => continue,
+            Some(Ok(e)) => e,
+        };
+        let name = entry.file_name().to_str().unwrap_or("");
+
+        if entry.file_type().is_dir() {
+            if SKIP_DIRS.contains(name) && entry.path() != root {
+                it.skip_current_dir();
+                continue;
+            }
+        } else if entry.file_type().is_file() {
+            let rel = entry.path()
+                .strip_prefix(&root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !rel.is_empty() {
+                out.push(serde_json::json!({
+                    "name": name.to_string(),
+                    "path": rel,
+                }));
+            }
+        }
+    }
+
+    out
 }

@@ -1,6 +1,6 @@
 {
   "productName": "LidPush",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "identifier": "com.lidprex.lidpush",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,6 +24,13 @@
     ],
     "security": {
       "csp": null
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["lidpush"]
+      }
     }
   },
   "bundle": {

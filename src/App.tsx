@@ -1,11 +1,11 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import appIcon from "./icon.png";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
-import { API, GitHubUser, Repo, PushResult, PushRecord } from "./lib/api";
+import { API, GitHubUser, Repo, PushResult, PushRecord, ListedFile } from "./lib/api";
 import { notify } from "./lib/notify";
 import { t, Lang, LANG_NAMES } from "./i18n";
 import {
@@ -44,6 +44,56 @@ function formatPushLog(phase: string, message: string): string {
   return `${labels[phase] ?? phase}: ${message}`;
 }
 
+const COMMON_KEEP_NAMES = new Set([
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+  ".env.example", ".env.sample", "favicon.ico", "tsconfig.json",
+  ".gitignore", "Dockerfile", "docker-compose.yml", "composer.lock",
+  "go.sum", "Cargo.lock", "Gemfile.lock", "gradlew", "Makefile",
+  "README.md", "vite.config.ts", "next.config.js", "webpack.config.js",
+]);
+
+function rankSuggestions(query: string, files: ListedFile[], keep: Set<string>): ListedFile[] {
+  const q = query.trim().toLowerCase();
+  const available = files.filter(f => !keep.has(f.name.toLowerCase()) && !keep.has(f.path.toLowerCase()) && f.name && f.name.trim());
+  if (!q) {
+    const sorted = [...available].sort((a, b) => {
+      const aDepth = depthOf(a.path), bDepth = depthOf(b.path);
+      if (aDepth !== bDepth) return aDepth - bDepth;
+      const aRoot = a.name.indexOf("/") === -1;
+      if (aRoot !== (b.name.indexOf("/") === -1)) return aRoot ? -1 : 1;
+      const ca = COMMON_KEEP_NAMES.has(a.name) ? 0 : 1;
+      const cb = COMMON_KEEP_NAMES.has(b.name) ? 0 : 1;
+      if (ca !== cb) return ca - cb;
+      return a.name.localeCompare(b.name);
+    });
+    return sorted.slice(0, 14);
+  }
+  const scored = available.map(f => {
+    const name = f.name.toLowerCase();
+    const path = f.path.toLowerCase();
+    let score = 5;
+    if (name === q) score = 0;
+    else if (name.startsWith(q)) score = 1;
+    else if (name.includes(q)) score = 2;
+    else if (path.includes(q)) score = 3;
+    else return null;
+    if (COMMON_KEEP_NAMES.has(f.name) && (score === 2 || score === 3)) score -= 1;
+    return { f, score };
+  }).filter((x): x is { f: ListedFile; score: number } => x !== null)
+    .sort((a, b) => a.score - b.score || a.f.path.length - b.f.path.length)
+    .slice(0, 14)
+    .map(x => x.f);
+  return scored;
+}
+
+function depthOf(p: string): number {
+  return p.split("/").length - 1;
+}
+
+function toKeepSet(tokens: string[]): Set<string> {
+  return new Set(tokens.map(t => t.toLowerCase()).filter(Boolean));
+}
+
 function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
   lang: Lang;
   onLangChange: (l: Lang) => void;
@@ -54,6 +104,18 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
 }) {
   const [showLang, setShowLang] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const langRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showLang) return;
+    const onClick = (e: MouseEvent) => {
+      if (langRef.current && !langRef.current.contains(e.target as Node)) {
+        setShowLang(false);
+      }
+    };
+    document.addEventListener("mousedown", onClick);
+    return () => document.removeEventListener("mousedown", onClick);
+  }, [showLang]);
 
   return (
     <div
@@ -74,18 +136,17 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
         bottom: 0,
         left: 0,
         right: 0,
-        height: "1px", 
-        background: "linear-gradient(to right, #00cec9, #6c5ce7, transparent)",
-        boxShadow: "0 1px 8px rgba(0, 206, 201, 0.3)", 
-        pointerEvents: "none" 
+        height: "1px",
+        background: "var(--border)",
+        pointerEvents: "none"
       }} />
       <div style={{ display: "flex", alignItems: "center", gap: 6, pointerEvents: "none" }}>
         <img src={appIcon} alt="LidPush Logo" width="16" height="16" style={{ objectFit: "contain" }} />
         <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.2px", color: "var(--text)" }}>
           LidPush
         </span>
-        <span style={{ fontSize: 11, color: "var(--accent)", fontFamily: "'Geist Mono'", fontWeight: 700, letterSpacing: "0.5px", textTransform: "uppercase" }}>
-          v1.1.0
+        <span style={{ fontSize: 11, color: "var(--accent)", fontFamily: "'JetBrains Mono', ui-monospace, monospace", fontWeight: 700, letterSpacing: "0.5px", textTransform: "uppercase" }}>
+          v2.0.0
         </span>
       </div>
 
@@ -122,7 +183,7 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
           </button>
         )}
 
-        <div style={{ position: "relative" }}>
+        <div ref={langRef} style={{ position: "relative" }}>
           <button
             onClick={() => setShowLang(!showLang)}
             title={tr("language")}
@@ -246,7 +307,7 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
         <div
           onClick={() => setShowLogoutConfirm(false)}
           style={{
-            position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)",
+            position: "fixed", top: 40, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.6)",
             display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
           }}
         >
@@ -322,7 +383,6 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
     try {
         const result = await API.getOAuthUrl();
         if (result?.url) {
-            await new Promise(resolve => setTimeout(resolve, 500));
             await shellOpen(result.url);
         }
       const interval = setInterval(async () => {
@@ -402,7 +462,7 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
               </div>
             ) : (
               <div style={{
-                background: "rgba(0,184,148,0.15)",
+                background: "rgba(63,174,132,0.15)",
                 width: 60,
                 height: 60,
                 borderRadius: "50%",
@@ -445,10 +505,9 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
               justifyContent: "center",
               gap: 8,
               transition: "all 0.2s",
-              boxShadow: "0 4px 12px rgba(108,92,231,0.25)",
             }}
             onMouseEnter={e => {
-              (e.currentTarget as HTMLElement).style.filter = "brightness(1.1)";
+              (e.currentTarget as HTMLElement).style.filter = "brightness(1.06)";
             }}
             onMouseLeave={e => {
               (e.currentTarget as HTMLElement).style.filter = "brightness(1.0)";
@@ -563,7 +622,7 @@ function Sidebar({
     <div style={{
       width: 260,
       flexShrink: 0,
-      background: "linear-gradient(to bottom, rgba(4, 4, 14, 0.8), rgba(8, 8, 22, 0.4) 100%)",
+      background: "linear-gradient(to bottom, rgba(12, 14, 19, 0.94), rgba(12, 14, 19, 0.72) 100%)",
       borderRight: "1px solid var(--border)",
       display: "flex",
       flexDirection: "column",
@@ -696,7 +755,7 @@ function Sidebar({
           left: 0,
           right: 0,
           height: 1,
-          background: "linear-gradient(to right, rgba(108, 92, 231, 0.3), rgba(108, 92, 231, 0.1), transparent)",
+          background: "var(--border)",
           pointerEvents: "none",
         }} />
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -980,7 +1039,7 @@ function PushProgressModal({
       <div
         onClick={onClose}
         style={{
-          position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+          position: "fixed", top: 40, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.7)",
           display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
           backdropFilter: "blur(8px)",
         }}
@@ -990,7 +1049,7 @@ function PushProgressModal({
           className="fade-in"
           style={{
             background: "var(--surface)",
-            border: `1px solid ${result.success ? "rgba(0,184,148,0.3)" : "rgba(225,112,85,0.3)"}`,
+            border: `1px solid ${result.success ? "rgba(63,174,132,0.3)" : "rgba(217,103,79,0.3)"}`,
             borderRadius: "var(--radius-lg)",
             padding: "24px 28px",
             width: 420,
@@ -998,7 +1057,7 @@ function PushProgressModal({
             display: "flex",
             flexDirection: "column",
             gap: 12,
-            boxShadow: `0 20px 40px ${result.success ? "rgba(0,184,148,0.15)" : "rgba(225,112,85,0.15)"}`,
+            boxShadow: `0 20px 40px ${result.success ? "rgba(63,174,132,0.15)" : "rgba(217,103,79,0.15)"}`,
             overflow: "hidden",
           }}
         >
@@ -1006,7 +1065,7 @@ function PushProgressModal({
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <div style={{
                 width: 40, height: 40, borderRadius: "50%",
-                background: result.success ? "rgba(0,184,148,0.15)" : "rgba(225,112,85,0.15)",
+                background: result.success ? "rgba(63,174,132,0.15)" : "rgba(217,103,79,0.15)",
                 display: "flex", alignItems: "center", justifyContent: "center",
               }}>
                 {result.success ? (
@@ -1077,8 +1136,8 @@ function PushProgressModal({
 
           {!result.success && result.error && (
             <div style={{
-              background: "rgba(225,112,85,0.08)", borderRadius: "var(--radius)", padding: 10,
-              border: "1px solid rgba(225,112,85,0.2)", color: "var(--red)", fontSize: 11,
+              background: "rgba(217,103,79,0.08)", borderRadius: "var(--radius)", padding: 10,
+              border: "1px solid rgba(217,103,79,0.2)", color: "var(--red)", fontSize: 11,
             }}>
               {result.error}
             </div>
@@ -1088,7 +1147,7 @@ function PushProgressModal({
           <div style={{
             flex: 1, overflowY: "auto",
             background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
-            border: "1px solid var(--border)", fontSize: 10, fontFamily: "'Geist Mono'",
+            border: "1px solid var(--border)", fontSize: 10, fontFamily: "'JetBrains Mono', ui-monospace, monospace",
             maxHeight: 200,
           }}>
             {logs.map((log, i) => (
@@ -1117,7 +1176,7 @@ function PushProgressModal({
   return (
     <div
       style={{
-        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        position: "fixed", top: 40, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.7)",
         display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
         backdropFilter: "blur(8px)",
       }}
@@ -1154,7 +1213,7 @@ function PushProgressModal({
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ fontSize: 10, color: "var(--text2)" }}>{tr("upload_progress")}</span>
-            <span style={{ fontSize: 10, fontWeight: 600, color: "var(--accent)", fontFamily: "'Geist Mono'" }}>
+            <span style={{ fontSize: 10, fontWeight: 600, color: "var(--accent)", fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}>
               {Math.round(progress)}%
             </span>
           </div>
@@ -1164,16 +1223,15 @@ function PushProgressModal({
             boxShadow: "inset 0 1px 3px rgba(0,0,0,0.2)",
           }}>
             <div style={{
-              height: "100%", background: "linear-gradient(90deg, var(--accent), var(--accent3))",
+              height: "100%", background: "var(--accent)",
               width: `${progress}%`, transition: "width 0.3s ease-out",
-              boxShadow: "0 0 10px rgba(108,92,231,0.6)",
             }} />
           </div>
         </div>
 
         <div style={{
           background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
-          border: "1px solid var(--border)", fontSize: 10, fontFamily: "'Geist Mono'",
+          border: "1px solid var(--border)", fontSize: 10, fontFamily: "'JetBrains Mono', ui-monospace, monospace",
           maxHeight: 80, overflowY: "auto",
         }}>
           <span style={{ color: "var(--text3)", fontSize: 9, fontWeight: 600 }}>CURRENT ACTIVITY:</span>
@@ -1193,7 +1251,7 @@ function PushProgressModal({
         <div style={{
           flex: 1, overflowY: "auto",
           background: "var(--surface2)", borderRadius: "var(--radius)", padding: 10,
-          border: "1px solid var(--border)", fontSize: 9, fontFamily: "'Geist Mono'",
+          border: "1px solid var(--border)", fontSize: 9, fontFamily: "'JetBrains Mono', ui-monospace, monospace",
           maxHeight: 150,
         }}>
           {logs.length === 0 ? (
@@ -1215,15 +1273,15 @@ function PushProgressModal({
             ...btnStyle("secondary"),
             borderColor: "var(--red)", 
             color: "var(--red)",
-            background: "rgba(225,112,85,0.06)",
+            background: "rgba(217,103,79,0.06)",
             fontFamily: "inherit",
           }}
           onMouseEnter={e => {
-            e.currentTarget.style.background = "rgba(225,112,85,0.15)";
+            e.currentTarget.style.background = "rgba(217,103,79,0.15)";
             e.currentTarget.style.borderColor = "var(--red)";
           }}
           onMouseLeave={e => {
-            e.currentTarget.style.background = "rgba(225,112,85,0.06)";
+            e.currentTarget.style.background = "rgba(217,103,79,0.06)";
             e.currentTarget.style.borderColor = "var(--red)";
           }}
         >
@@ -1247,6 +1305,9 @@ function MainPanel({
   const [localPath, setLocalPath] = useState("");
   const [commitMsg, setCommitMsg] = useState("");
   const [cleanBefore, setCleanBefore] = useState(true);
+  const [uploadMode, setUploadMode] = useState<"update" | "replace">("update");
+  const [keepFiles, setKeepFiles] = useState("");
+  const [keepQuery, setKeepQuery] = useState("");
   const [pushing, setPushing] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [showForceConfirm, setShowForceConfirm] = useState(false);
@@ -1258,18 +1319,31 @@ function MainPanel({
   const [showConfirmAgain, setShowConfirmAgain] = useState(false);
   const [isRePush, setIsRePush] = useState(false);
   const pushAbortControllerRef = useRef<AbortController | null>(null);
+  const keepInputRef = useRef<HTMLInputElement>(null);
   const [isBrowsing, setIsBrowsing] = useState(false);
 
 
   const [scanResult, setScanResult] = useState<any>(null);
   const [scanLoading, setScanLoading] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [reScan, setReScan] = useState(false);
+  const scanPathRef = useRef("");
+
+  const [fileList, setFileList] = useState<ListedFile[]>([]);
+  const fileListCacheRef = useRef<Map<string, ListedFile[]>>(new Map());
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestIdx, setSuggestIdx] = useState(-1);
+  const [suggestLoading, setSuggestLoading] = useState(false);
 
   const [progressFiles, setProgressFiles] = useState<number>(0);
   const [progressCurrentFile, setProgressCurrentFile] = useState<string>("");
   const [pushProgress, setPushProgress] = useState<PushProgressState>({ percent: 0, message: "", phase: "" });
   const [animatedMessage, setAnimatedMessage] = useState("");
   const [dotCount, setDotCount] = useState(0);
+
+  const keepList = useCallback(() => {
+    return keepFiles.split(",").map(s => s.trim()).filter(Boolean);
+  }, [keepFiles]);
 
   useEffect(() => {
     const unsubs: (() => void)[] = [];
@@ -1297,6 +1371,9 @@ function MainPanel({
       if (type === "force_push") {
         setShowForceConfirm(true);
         notify(title, body);
+      } else if (type === "no_changes") {
+        notify(title, body);
+        onPushLog(`Warning: ${title} - ${body}`);
       }
     }).then(u => unsubs.push(u));
 
@@ -1315,32 +1392,94 @@ useEffect(() => {
 
 
   useEffect(() => {
-    if (!localPath) {
+    const path = (localPath || "").trim();
+    if (!path) {
       setScanResult(null);
       setScanError(null);
+      setScanLoading(false);
+      setReScan(false);
+      scanPathRef.current = "";
       return;
     }
 
-    setScanLoading(true);
-    setScanError(null);
-    setScanResult(null);
+    const samePath = path === scanPathRef.current;
+    scanPathRef.current = path;
 
-    const runScan = async () => {
+    if (!samePath) {
+      setScanResult(null);
+      setScanError(null);
+      setScanLoading(true);
+    } else {
+      setReScan(true);
+    }
+
+    const timer = setTimeout(async () => {
       try {
         setProgressFiles(0);
         setProgressCurrentFile("");
-        const stats = await API.scanProject(localPath);
+        const stats = await API.scanProject(path, keepList());
         setScanResult(stats);
+        setScanError(null);
       } catch (e: any) {
         console.error("Scan failed:", e);
         setScanError(e.message || "Failed to analyze folder");
       } finally {
         setScanLoading(false);
+        setReScan(false);
       }
-    };
+    }, samePath ? 600 : 0);
 
-    runScan();
+    return () => clearTimeout(timer);
+  }, [localPath, keepFiles, keepList]);
+
+  useEffect(() => {
+    const p = (localPath || "").trim();
+    if (!p) {
+      setFileList([]);
+      return;
+    }
+    const cached = fileListCacheRef.current.get(p);
+    if (cached) {
+      setFileList(cached);
+      return;
+    }
+    setSuggestLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const files = await API.listProjectFiles(p);
+        fileListCacheRef.current.set(p, files);
+        setFileList(files);
+      } catch (e) {
+        console.warn("listProjectFiles failed:", e);
+      } finally {
+        setSuggestLoading(false);
+      }
+    }, 400);
+    return () => clearTimeout(timer);
   }, [localPath]);
+
+  const suggestionList = useMemo(() => {
+    if (!suggestOpen || !(localPath || "").trim()) return [];
+    try {
+      return rankSuggestions(keepQuery, fileList, toKeepSet(keepList()));
+    } catch (e) {
+      return [];
+    }
+  }, [suggestOpen, keepQuery, keepFiles, fileList, localPath, keepList]);
+
+  const addKeepToken = (name: string) => {
+    const tokens = keepList();
+    const norm = tokens.map(t => t.toLowerCase());
+    if (name && !norm.includes(name.toLowerCase())) {
+      setKeepFiles(tokens.length ? [...tokens, name].join(", ") : name);
+    }
+    setKeepQuery("");
+    setSuggestIdx(-1);
+  };
+
+  const removeKeepToken = (name: string) => {
+    setKeepFiles(keepList().filter(t => t !== name).join(", "));
+  };
 
 const browsePath = async () => {
   if (isBrowsing) return; 
@@ -1387,7 +1526,7 @@ const browsePath = async () => {
 
 const executePush = async (force: boolean) => {
   if (!repo) {
-    onPushLog("✗ Error: No repository selected");
+    onPushLog("Error: No repository selected");
     setPushing(false);
     return;
   }
@@ -1410,6 +1549,8 @@ const executePush = async (force: boolean) => {
       clean_before_push: true,
       is_private: repo.private,
       force_push: force,
+      upload_mode: uploadMode,
+      keep_files: keepList(),
       preview_secrets: scanResult?.secrets_found ?? 0,
       preview_lines_of_code: scanResult?.lines_of_code ?? 0,
       preview_total_size_mb: scanResult?.total_size_mb ?? 0,
@@ -1429,14 +1570,14 @@ const executePush = async (force: boolean) => {
       setShowForceConfirm(true);
       notify(tr("force_push_required"), tr("force_push_msg"));
     } else {
-      onPushLog(`✗ Error: ${result.error}`);
+      onPushLog(`Error: ${result.error}`);
       setPushResult(result);
       setPushing(false);
       onPushComplete(result);
     }
   } catch (e: any) {
     if (e.name === "AbortError") {
-      onPushLog(`✗ Upload cancelled by user`);
+      onPushLog(`Upload cancelled by user`);
       setPushResult({
         success: false, files_pushed: 0, files_cleaned: 0,
         secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: null,
@@ -1450,7 +1591,7 @@ const executePush = async (force: boolean) => {
         setShowForceConfirm(true);
         notify(tr("force_push_required"), tr("force_push_msg"));
       } else {
-        onPushLog(`✗ Error: ${e.message}`);
+        onPushLog(`Error: ${e.message}`);
         setPushResult({
           success: false, files_pushed: 0, files_cleaned: 0,
           secrets_blocked: 0, total_size_mb: 0, clean_size_mb: 0, lines_of_code: 0, commit_sha: null,
@@ -1478,7 +1619,7 @@ const executePush = async (force: boolean) => {
     }
     if (repo) {
       try {
-        await API.cancelPush(repo.full_name);
+        await API.cancelPush();
       } catch (err) {
         console.error("Cancel API call failed:", err);
       }
@@ -1545,11 +1686,11 @@ const executePush = async (force: boolean) => {
         )}
       </div>
 
-      <div style={{ flex: 1, overflowY: "auto", padding: "20px 24px" }}>
+      <div style={{ flex: 1, overflowY: "auto", padding: "20px 24px", display: "flex", flexDirection: "column", maxWidth: 900, width: "100%", margin: "0 auto" }}>
 
         <div style={{
-          background: "linear-gradient(135deg, rgba(108,92,231,0.06) 0%, rgba(0,206,201,0.03) 100%)",
-          border: "1px solid rgba(108,92,231,0.15)",
+          background: "linear-gradient(135deg, rgba(77,124,254,0.06) 0%, rgba(70,167,145,0.03) 100%)",
+          border: "1px solid rgba(77,124,254,0.15)",
           borderRadius: "var(--radius)",
           padding: "12px 16px",
           marginBottom: 16,
@@ -1558,7 +1699,7 @@ const executePush = async (force: boolean) => {
           gap: 12,
         }}>
           <div style={{
-            background: "rgba(108,92,231,0.12)",
+            background: "rgba(77,124,254,0.12)",
             borderRadius: 8,
             width: 32,
             height: 32,
@@ -1622,7 +1763,7 @@ const executePush = async (force: boolean) => {
                 style={{
                   background: "none", border: "none", outline: "none",
                   color: "var(--text)", fontSize: 12, width: "100%",
-                  fontFamily: "'Geist Mono'", padding: "10px 0",
+                  fontFamily: "'JetBrains Mono', ui-monospace, monospace", padding: "10px 0",
                 }}
               />
             </div>
@@ -1661,7 +1802,7 @@ const executePush = async (force: boolean) => {
                   <span style={{ fontWeight: 600, color: "var(--accent)" }}>{progressFiles}</span> files scanned...
                   {progressCurrentFile && (
                     <div style={{
-                      fontFamily: "'Geist Mono'",
+                      fontFamily: "'JetBrains Mono', ui-monospace, monospace",
                       fontSize: 9,
                       color: "var(--text3)",
                       overflow: "hidden",
@@ -1683,8 +1824,8 @@ const executePush = async (force: boolean) => {
 
           {scanError && (
             <div style={{
-              background: "rgba(225,112,85,0.08)",
-              border: "1px solid rgba(225,112,85,0.2)",
+              background: "rgba(217,103,79,0.08)",
+              border: "1px solid rgba(217,103,79,0.2)",
               borderRadius: "var(--radius)",
               padding: 10,
               color: "var(--red)",
@@ -1711,10 +1852,11 @@ const executePush = async (force: boolean) => {
               gap: 10,
             }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid var(--border)", paddingBottom: 6 }}>
-                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)" }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)", display: "flex", alignItems: "center", gap: 6 }}>
                   {tr("scan_preview_title")}
+                  {reScan && <RefreshCw size={10} className="spinner" color="var(--accent)" />}
                 </span>
-                <span style={{ fontSize: 9, color: "var(--accent)", background: "rgba(108,92,231,0.1)", padding: "2px 6px", borderRadius: 4, fontWeight: 500 }}>
+                <span style={{ fontSize: 9, color: "var(--accent)", background: "rgba(77,124,254,0.1)", padding: "2px 6px", borderRadius: 4, fontWeight: 500 }}>
                   {scanResult.lines_of_code ? scanResult.lines_of_code.toLocaleString() : 0} {tr("stats_badge_loc")}
                 </span>
               </div>
@@ -1751,8 +1893,8 @@ const executePush = async (force: boolean) => {
 
               {scanResult.secrets_found > 0 && (
                 <div style={{
-                  background: "rgba(253,203,110,0.1)",
-                  border: "1px solid rgba(253,203,110,0.2)",
+                  background: "rgba(217,164,65,0.1)",
+                  border: "1px solid rgba(217,164,65,0.2)",
                   borderRadius: 6,
                   padding: "6px 10px",
                   display: "flex",
@@ -1795,13 +1937,13 @@ const executePush = async (force: boolean) => {
           <div style={{
             display: "flex", alignItems: "flex-start", gap: 10,
             padding: "12px 14px",
-            background: "rgba(108,92,231,0.06)",
-            border: "1px solid rgba(108,92,231,0.15)",
+            background: "rgba(77,124,254,0.06)",
+            border: "1px solid rgba(77,124,254,0.15)",
             borderRadius: "var(--radius)",
           }}>
             <div style={{
               width: 18, height: 18, borderRadius: "50%",
-              background: "rgba(108,92,231,0.15)",
+              background: "rgba(77,124,254,0.15)",
               display: "flex", alignItems: "center", justifyContent: "center",
               color: "var(--accent)", flexShrink: 0, marginTop: 1,
             }}>
@@ -1814,6 +1956,222 @@ const executePush = async (force: boolean) => {
               </p>
             </div>
           </div>
+
+          <div style={{ marginTop: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+              <p style={{ fontSize: 12, fontWeight: 600, color: "var(--text)", margin: 0 }}>
+                {tr("upload_mode_title")}
+              </p>
+              <span style={{
+                fontSize: 9, textTransform: "uppercase", letterSpacing: "0.4px", fontWeight: 600,
+                color: uploadMode === "update" ? "var(--accent3)" : "var(--red)",
+                background: uploadMode === "update" ? "rgba(63,174,132,0.1)" : "rgba(217,103,79,0.1)",
+                border: `1px solid ${uploadMode === "update" ? "rgba(63,174,132,0.3)" : "rgba(217,103,79,0.3)"}`,
+                borderRadius: 20, padding: "3px 10px",
+              }}>
+                {tr(uploadMode === "update" ? "upload_mode_safe" : "upload_mode_destructive")}
+              </span>
+            </div>
+            <div role="radiogroup" aria-label={tr("upload_mode_title")} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              {([["update", <RefreshCw size={14} key="i" />], ["replace", <Upload size={14} key="i" />]] as [string, React.ReactNode][]).map(([key, icon]) => {
+                const active = uploadMode === key;
+                return (
+                  <button
+                    key={key}
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setUploadMode(key as "update" | "replace")}
+                    onMouseEnter={e => { if (!active) (e.currentTarget as HTMLElement).style.borderColor = "var(--border2)"; }}
+                    onMouseLeave={e => { if (!active) (e.currentTarget as HTMLElement).style.borderColor = "var(--border)"; }}
+                    style={{
+                      position: "relative",
+                      textAlign: "left",
+                      cursor: "pointer",
+                      background: active ? "rgba(77,124,254,0.08)" : "var(--surface2)",
+                      border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                      borderRadius: "var(--radius)",
+                      padding: "12px 14px",
+                      transition: "border-color 0.15s, background 0.15s",
+                      outline: "none",
+                      display: "flex", flexDirection: "column", gap: 6,
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, paddingRight: 20 }}>
+                      <div style={{
+                        width: 26, height: 26, borderRadius: 8, flexShrink: 0,
+                        background: active ? "rgba(77,124,254,0.15)" : "var(--surface3)",
+                        border: `1px solid ${active ? "rgba(77,124,254,0.4)" : "var(--border)"}`,
+                        display: "flex", alignItems: "center", justifyContent: "center",
+                        color: active ? "var(--accent)" : "var(--text3)",
+                      }}>
+                        {icon}
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text)" }}>
+                        {tr(key === "update" ? "upload_mode_update" : "upload_mode_replace")}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: 10, color: "var(--text2)", lineHeight: 1.45 }}>
+                      {tr(key === "update" ? "upload_mode_update_desc" : "upload_mode_replace_desc")}
+                    </span>
+                    <span style={{
+                      position: "absolute", top: 12, right: 12,
+                      width: 14, height: 14, borderRadius: "50%",
+                      border: `1.5px solid ${active ? "var(--accent)" : "var(--border2)"}`,
+                      background: active ? "var(--accent)" : "transparent",
+                      display: "flex", alignItems: "center", justifyContent: "center",
+                    }}>
+                      {active && <Check size={9} color="#fff" strokeWidth={3.5} style={{ fontWeight: 900 }} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div style={{ marginTop: 12 }}>
+            <p style={{ fontSize: 12, fontWeight: 600, color: "var(--text)", marginBottom: 2 }}>
+              {tr("keep_files_title")}
+            </p>
+            <p style={{ fontSize: 10.5, color: "var(--text2)", marginBottom: 6, lineHeight: 1.4 }}>
+              {tr("keep_files_desc")}
+            </p>
+            <div style={{ position: "relative" }}>
+              <div
+                onMouseDown={() => {
+                  const el = keepInputRef.current;
+                  if (el) { el.focus(); }
+                }}
+                style={{
+                  background: "var(--surface2)",
+                  border: suggestOpen ? "1px solid var(--accent)" : "1px solid var(--border)",
+                  borderRadius: "var(--radius)",
+                  padding: "5px 6px",
+                  display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4,
+                  minHeight: 36, cursor: "text",
+                  transition: "border-color 0.15s",
+                }}
+              >
+                {keepList().map(token => (
+                  <span key={token} style={{
+                    display: "inline-flex", alignItems: "center", gap: 5,
+                    background: "rgba(77,124,254,0.12)", border: "1px solid rgba(77,124,254,0.3)",
+                    borderRadius: 6, padding: "2px 3px 2px 6px",
+                  }}>
+                    <FileTypeBadge name={token} />
+                    <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text)" }}>{token}</span>
+                    <button
+                      onMouseDown={e => { e.preventDefault(); removeKeepToken(token); }}
+                      style={{
+                        width: 14, height: 14, borderRadius: 4, border: "none", cursor: "pointer",
+                        background: "rgba(255,255,255,0.08)", color: "var(--text2)",
+                        display: "flex", alignItems: "center", justifyContent: "center",
+                        padding: 0, margin: 0,
+                      }}
+                    >
+                      <X size={9} strokeWidth={3} />
+                    </button>
+                  </span>
+                ))}
+                <input
+                  ref={keepInputRef}
+                  value={keepQuery}
+                  onChange={e => setKeepQuery(e.target.value)}
+                  onFocus={() => { setSuggestIdx(-1); setSuggestOpen(true); }}
+                  onBlur={() => setTimeout(() => { setSuggestOpen(false); setSuggestIdx(-1); }, 120)}
+                  onKeyDown={e => {
+                    if (e.key === "Backspace" && !keepQuery && keepList().length > 0) {
+                      removeKeepToken(keepList()[keepList().length - 1]);
+                      return;
+                    }
+                    if (!suggestOpen || suggestionList.length === 0) {
+                      if (e.key === "Escape") { setSuggestOpen(false); setSuggestIdx(-1); }
+                      else if (e.key === "Enter" && keepQuery.trim()) {
+                        e.preventDefault();
+                        addKeepToken(keepQuery.trim());
+                      }
+                      return;
+                    }
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSuggestIdx(i => (i + 1) % suggestionList.length);
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSuggestIdx(i => (i <= 0 ? suggestionList.length - 1 : i - 1));
+                    } else if (e.key === "Enter" || e.key === "Tab") {
+                      const s = suggestionList[suggestIdx];
+                      if (s) {
+                        e.preventDefault();
+                        addKeepToken(s.name);
+                      } else if (e.key === "Enter" && keepQuery.trim()) {
+                        e.preventDefault();
+                        addKeepToken(keepQuery.trim());
+                      }
+                    } else if (e.key === "Escape") {
+                      setSuggestOpen(false);
+                      setSuggestIdx(-1);
+                    }
+                  }}
+                  placeholder={keepList().length === 0 ? tr("keep_files_placeholder") : ""}
+                  style={{
+                    flex: 1, minWidth: 150,
+                    background: "none", border: "none", outline: "none",
+                    color: "var(--text)", fontSize: 12,
+                    padding: "5px 2px",
+                  }}
+                />
+                {suggestLoading && (
+                  <RefreshCw size={12} className="spinner" color="var(--text3)" style={{ margin: "0 4px" }} />
+                )}
+              </div>
+              {suggestOpen && !suggestLoading && suggestionList.length > 0 && (
+                <div className="fade-in" style={{
+                  position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 60,
+                  background: "var(--surface3)", border: "1px solid var(--border2)",
+                  borderRadius: "var(--radius)", boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
+                  overflow: "hidden",
+                }}>
+                  <div style={{ maxHeight: 230, overflowY: "auto" }}>
+                    {suggestionList.map((f, i) => (
+                      <button
+                        key={f.path + f.name}
+                        onMouseDown={e => { e.preventDefault(); addKeepToken(f.name); }}
+                        onMouseEnter={() => setSuggestIdx(i)}
+                        style={{
+                          width: "100%", display: "flex", alignItems: "center", gap: 8,
+                          padding: "7px 10px", textAlign: "left", cursor: "pointer",
+                          fontFamily: "inherit", border: "none",
+                          borderBottom: "1px solid rgba(255,255,255,0.04)",
+                          background: i === suggestIdx ? "rgba(77,124,254,0.12)" : "transparent",
+                        }}
+                      >
+                        <FileTypeBadge name={f.name} />
+                        <span style={{ fontSize: 11, color: "var(--text)", fontWeight: 600, flexShrink: 0 }}>
+                          {f.name}
+                        </span>
+                        <span style={{
+                          fontSize: 9, color: "var(--text3)", marginLeft: "auto",
+                          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "46%",
+                        }}>
+                          {f.path}
+                        </span>
+                        <Check size={11} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {suggestOpen && !suggestLoading && suggestionList.length === 0 && fileList.length > 0 && (
+                <div style={{
+                  position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 60,
+                  background: "var(--surface3)", border: "1px solid var(--border2)", borderRadius: "var(--radius)",
+                  padding: "8px 10px", fontSize: 10, color: "var(--text3)",
+                }}>
+                  {tr("keep_files_no_match")}
+                </div>
+              )}
+            </div>
+          </div>
         </Section>
 
         <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1821,12 +2179,12 @@ const executePush = async (force: boolean) => {
   <div>
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
       <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)" }}>{tr("upload_progress")}</span>
-      <span style={{ fontSize: 11, fontWeight: 700, color: "var(--accent)", fontFamily: "'Geist Mono'" }}>
+      <span style={{ fontSize: 11, fontWeight: 700, color: "var(--accent)", fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}>
         {pushProgress.percent}%
       </span>
     </div>
     {pushProgress.message && (
-      <p style={{ fontSize: 9, color: "var(--text3)", margin: "0 0 6px 0", fontFamily: "'Geist Mono'" }}>
+      <p style={{ fontSize: 9, color: "var(--text3)", margin: "0 0 6px 0", fontFamily: "'JetBrains Mono', ui-monospace, monospace" }}>
         {animatedMessage || pushProgress.message}
       </p>
     )}
@@ -1837,10 +2195,9 @@ const executePush = async (force: boolean) => {
     }}>
       <div style={{
         height: "100%",
-        background: "linear-gradient(90deg, var(--accent), var(--accent3))",
+        background: "var(--accent)",
         width: `${Math.max(pushProgress.percent, 3)}%`,
         transition: "width 0.3s ease-out",
-        boxShadow: "0 0 10px rgba(108,92,231,0.6)",
       }} />
     </div>
   </div>
@@ -1937,7 +2294,7 @@ const executePush = async (force: boolean) => {
               alignItems: "center",
               gap: 6,
               padding: "6px 10px",
-              background: "rgba(253,203,110,0.1)",
+              background: "rgba(217,164,65,0.1)",
               borderRadius: "var(--radius)",
             }}>
               <AlertCircle size={10} />
@@ -1952,7 +2309,7 @@ const executePush = async (force: boolean) => {
           <div style={{ textAlign: "center", padding: "8px 0" }}>
             <div style={{
               width: 48, height: 48, borderRadius: "50%",
-              background: "rgba(108,92,231,0.15)",
+              background: "rgba(77,124,254,0.15)",
               display: "flex", alignItems: "center", justifyContent: "center",
               margin: "0 auto 16px",
             }}>
@@ -1961,9 +2318,20 @@ const executePush = async (force: boolean) => {
             <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
               {tr("confirm_push")} {repo.name}
             </h3>
-            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 24 }}>
+            <p style={{ fontSize: 12, color: "var(--text2)", marginBottom: 16 }}>
               {tr("confirm_push_msg")}
             </p>
+            <div style={{
+              fontSize: 11, background: "var(--surface2)",
+              border: "1px solid var(--border)", borderRadius: "var(--radius)",
+              padding: "8px 10px", marginBottom: 24, display: "flex",
+              alignItems: "center", justifyContent: "space-between",
+            }}>
+              <span style={{ color: "var(--text2)" }}>{tr("upload_mode_title")}</span>
+              <span style={{ color: "var(--accent)", fontWeight: 700 }}>
+                {uploadMode === "update" ? tr("upload_mode_update") : tr("upload_mode_replace")}
+              </span>
+            </div>
             <div style={{ display: "flex", gap: 10 }}>
               <button
                 onClick={() => setShowConfirm(false)}
@@ -1990,7 +2358,7 @@ const executePush = async (force: boolean) => {
           <div style={{ textAlign: "center", padding: "8px 0" }}>
             <div style={{
               width: 48, height: 48, borderRadius: "50%",
-              background: "rgba(225,112,85,0.15)",
+              background: "rgba(217,103,79,0.15)",
               display: "flex", alignItems: "center", justifyContent: "center",
               margin: "0 auto 16px",
             }}>
@@ -2040,7 +2408,7 @@ const executePush = async (force: boolean) => {
           <div style={{ textAlign: "center", padding: "8px 0" }}>
             <div style={{
               width: 48, height: 48, borderRadius: "50%",
-              background: "rgba(225,112,85,0.15)",
+              background: "rgba(217,103,79,0.15)",
               display: "flex", alignItems: "center", justifyContent: "center",
               margin: "0 auto 16px",
             }}>
@@ -2092,7 +2460,7 @@ const executePush = async (force: boolean) => {
     <div style={{ textAlign: "center", padding: "8px 0" }}>
       <div style={{
         width: 48, height: 48, borderRadius: "50%",
-        background: "rgba(253,203,110,0.15)",
+        background: "rgba(217,164,65,0.15)",
         display: "flex", alignItems: "center", justifyContent: "center",
         margin: "0 auto 16px",
       }}>
@@ -2131,8 +2499,8 @@ const executePush = async (force: boolean) => {
     <div style={{ textAlign: "center", padding: "8px 0" }}>
       
       <div style={{
-        background: "linear-gradient(135deg, rgba(0,184,148,0.1) 0%, rgba(108,92,231,0.05) 100%)",
-        border: "1px solid rgba(0,184,148,0.3)",
+        background: "linear-gradient(135deg, rgba(63,174,132,0.1) 0%, rgba(77,124,254,0.05) 100%)",
+        border: "1px solid rgba(63,174,132,0.3)",
         borderRadius: "var(--radius-lg)",
         padding: "20px",
         marginBottom: 24,
@@ -2142,7 +2510,7 @@ const executePush = async (force: boolean) => {
           width: 48,
           height: 48,
           borderRadius: "50%",
-          background: "rgba(0,184,148,0.15)",
+          background: "rgba(63,174,132,0.15)",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -2167,7 +2535,7 @@ const executePush = async (force: boolean) => {
         </p>
         <div style={{
           padding: "10px 16px",
-          background: "rgba(108,92,231,0.12)",
+          background: "rgba(77,124,254,0.12)",
           borderRadius: "var(--radius)",
           display: "inline-flex",
           alignItems: "center",
@@ -2207,15 +2575,15 @@ const executePush = async (force: boolean) => {
           border: "1px solid var(--border)"
         }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-            <span style={{ color: "var(--text3)" }}>📁 Files pushed:</span>
+            <span style={{ color: "var(--text3)" }}>Files pushed:</span>
             <span style={{ color: "var(--accent)", fontWeight: 600 }}>{pushResult.files_pushed}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-            <span style={{ color: "var(--text3)" }}>🧹 Files cleaned:</span>
-            <span style={{ color: "var(--accent3)", fontWeight: 600 }}>{pushResult.files_cleaned}</span>
+            <span style={{ color: "var(--text3)" }}>Files cleaned:</span>
+            <span style={{ color: "var(--green)", fontWeight: 600 }}>{pushResult.files_cleaned}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "var(--text3)" }}>💾 Size saved:</span>
+            <span style={{ color: "var(--text3)" }}>Size saved:</span>
             <span style={{ color: "var(--green)", fontWeight: 600 }}>{(pushResult.total_size_mb - pushResult.clean_size_mb)} MB</span>
           </div>
         </div>
@@ -2355,7 +2723,7 @@ function LogPanel({ logs, history, onClear, tr }: {
             height: "100%",
             overflowY: "auto",
             padding: 10,
-            fontFamily: "'Geist Mono'", 
+            fontFamily: "'JetBrains Mono', ui-monospace, monospace", 
             fontSize: 10,
             transition: "left 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
           }}
@@ -2411,7 +2779,7 @@ function LogPanel({ logs, history, onClear, tr }: {
                 </a>
                 <span style={{
                   fontSize: 7, fontWeight: 600, padding: "1px 4px", borderRadius: 3,
-                  background: record.is_private ? "rgba(253,203,110,0.15)" : "rgba(108,92,231,0.15)",
+                  background: record.is_private ? "rgba(217,164,65,0.15)" : "rgba(77,124,254,0.15)",
                   color: record.is_private ? "var(--yellow)" : "var(--accent)",
                 }}>
                   {record.is_private ? tr("private") : tr("public")}
@@ -2480,11 +2848,73 @@ function Chip({ icon, label, color }: { icon?: React.ReactNode; label: string; c
   );
 }
 
+const FILE_BADGE_STYLES: Record<string, { label: string; bg: string; fg: string }> = {
+  ts:     { label: "TS",   bg: "#3178c6", fg: "#fff" },
+  tsx:    { label: "TSX",  bg: "#3178c6", fg: "#fff" },
+  js:     { label: "JS",   bg: "#f0d264", fg: "#191909" },
+  jsx:    { label: "JSX",  bg: "#f0d264", fg: "#191909" },
+  mjs:    { label: "JS",   bg: "#f0d264", fg: "#191909" },
+  cjs:    { label: "JS",   bg: "#f0d264", fg: "#191909" },
+  json:   { label: "{}",   bg: "#c9b458", fg: "#191909" },
+  jsonc:  { label: "{}",   bg: "#c9b458", fg: "#191909" },
+  css:    { label: "#",    bg: "#7d5fb8", fg: "#fff" },
+  scss:   { label: "SCS",  bg: "#c6538c", fg: "#fff" },
+  less:   { label: "LES",  bg: "#2a78b5", fg: "#fff" },
+  html:   { label: "<>",   bg: "#e44d26", fg: "#fff" },
+  vue:    { label: "VUE",  bg: "#41b883", fg: "#08261b" },
+  svelte: { label: "SVE",  bg: "#ff3e00", fg: "#fff" },
+  md:     { label: "MD",   bg: "#47505c", fg: "#fff" },
+  py:     { label: "PY",   bg: "#3776ab", fg: "#fff" },
+  rs:     { label: "RS",   bg: "#dea584", fg: "#3a1f16" },
+  go:     { label: "GO",   bg: "#00add8", fg: "#0b1f26" },
+  java:   { label: "JV",   bg: "#e76f00", fg: "#fff" },
+  rb:     { label: "RB",   bg: "#cc342d", fg: "#fff" },
+  php:    { label: "PHP",  bg: "#777bb3", fg: "#fff" },
+  yml:    { label: "YM",   bg: "#5b8db8", fg: "#fff" },
+  yaml:   { label: "YA",   bg: "#5b8db8", fg: "#fff" },
+  toml:   { label: "TM",   bg: "#9f9f9f", fg: "#1a1a1a" },
+  lock:   { label: "LN",   bg: "#4c8a5b", fg: "#fff" },
+  env:    { label: "KV",   bg: "#8a5a2b", fg: "#fff" },
+  svg:    { label: "SVG",  bg: "#e7a152", fg: "#241202" },
+  png:    { label: "IM",   bg: "#3aa160", fg: "#fff" },
+  jpg:    { label: "IM",   bg: "#3aa160", fg: "#fff" },
+  jpeg:   { label: "IM",   bg: "#3aa160", fg: "#fff" },
+  gif:    { label: "IM",   bg: "#3aa160", fg: "#fff" },
+  webp:   { label: "IM",   bg: "#3aa160", fg: "#fff" },
+  ico:    { label: "ICO",  bg: "#5b8db8", fg: "#fff" },
+  txt:    { label: "TXT",  bg: "#5a6472", fg: "#fff" },
+  sql:    { label: "SQL",  bg: "#db7c2b", fg: "#fff" },
+  sh:     { label: "SH",   bg: "#3e819f", fg: "#fff" },
+  bat:    { label: "BAT",  bg: "#3e2330", fg: "#fff" },
+  ps1:    { label: "PS1",  bg: "#375182", fg: "#fff" },
+};
+
+function FileTypeBadge({ name }: { name: string }) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  const style = FILE_BADGE_STYLES[ext] ?? {
+    label: (ext || "F").slice(0, 3).toUpperCase(),
+    bg: "#47505c",
+    fg: "#fff",
+  };
+  return (
+    <div style={{
+      width: 20, height: 20, borderRadius: 5, flexShrink: 0,
+      background: style.bg, color: style.fg,
+      display: "flex", alignItems: "center", justifyContent: "center",
+      fontSize: 7.5, fontWeight: 800, letterSpacing: "-0.4px",
+      fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+    }}>
+      {style.label}
+    </div>
+  );
+}
+
 function StatBadge({ icon, val, color }: { icon: React.ReactNode; val: number; color: string }) {
   return (
     <span style={{
       display: "inline-flex", alignItems: "center", gap: 3,
-      fontSize: 10, color, fontFamily: "'Geist Mono'",
+      fontSize: 10, color, fontFamily: "'JetBrains Mono', ui-monospace, monospace",
     }}>
       {icon}{val}
     </span>
@@ -2496,7 +2926,7 @@ function Modal({ children, onClose }: { children: React.ReactNode; onClose: () =
     <div
       onClick={onClose}
       style={{
-        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        position: "fixed", top: 40, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.7)",
         display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200,
       }}
     >
@@ -2564,16 +2994,16 @@ function btnStyle(variant: "primary" | "secondary") {
 
 function getLogColor(log: string) {
   const lower = log.toLowerCase();
-  if (lower.includes("✗") || lower.includes("error") || lower.includes("failed")) {
+  if (lower.includes("error") || lower.includes("failed")) {
     return "var(--red)";
   }
-  if (lower.includes("⚠") || lower.includes("warn") || lower.includes("secret")) {
+  if (lower.includes("warn") || lower.includes("secret")) {
     return "var(--yellow)";
   }
   if (lower.includes("cleaning:") || lower.includes("removed junk") || lower.includes("skipped folder")) {
     return "var(--yellow)";
   }
-  if (lower.includes("copying:") || lower.includes("uploading:") || lower.includes("upload") || lower.includes("✓") || lower.includes("success")) {
+  if (lower.includes("copying:") || lower.includes("uploading:") || lower.includes("upload") || lower.includes("success")) {
     return "var(--green)";
   }
   if (lower.includes("git:") || lower.includes("committing") || lower.includes("staging")) {
@@ -2590,7 +3020,7 @@ function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => st
     <div
       onClick={onClose}
       style={{
-        position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+        position: "fixed", top: 40, left: 0, right: 0, bottom: 0, background: "rgba(0,0,0,0.7)",
         display: "flex", alignItems: "center", justifyContent: "center", zIndex: 300,
         backdropFilter: "blur(8px)",
       }}
@@ -2825,7 +3255,7 @@ export default function App() {
       .then(r => setHistory(r.history || []))
       .catch(e => {
         console.error("Failed to load push history:", e);
-        setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ✗ Failed to load history from database`]);
+        setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] Failed to load history from database`]);
       });
   }, []);
 
@@ -2863,13 +3293,45 @@ export default function App() {
   };
 
   useEffect(() => {
-    API.getAuthStatus().then(s => {
-      if (s.authenticated && s.user) {
-        checkWorkspaceFlow(s.user).then(() => setAuthChecked(true));
-      } else {
+    let stopped = false;
+    const check = async (attempt: number) => {
+      try {
+        const s = await API.getAuthStatus();
+        if (stopped) return;
+        if (s.authenticated && s.user) {
+          checkWorkspaceFlow(s.user).then(() => setAuthChecked(true));
+          return;
+        }
+        // Not signed in — show the sign-in screen right away.
         setAuthChecked(true);
+      } catch {
+        if (!stopped && attempt < 30) {
+          setTimeout(() => check(attempt + 1), 300);
+        } else if (!stopped) {
+          setAuthChecked(true);
+        }
       }
-    }).catch(() => setAuthChecked(true));
+    };
+    check(0);
+    return () => { stopped = true; };
+  }, []);
+
+  // Deep link handoff: the browser opened lidpush:// and the Rust side stored
+  // the app token — re-check auth so the SPA flips to the dashboard.
+  useEffect(() => {
+    let un: (() => void) | null = null;
+    (async () => {
+      un = await listen<any>("lidpush-auth-complete", () => {
+        API.getAuthStatus().then(status => {
+          if (status.authenticated && status.user) {
+            setUser(status.user);
+            checkWorkspaceFlow(status.user).then(() => {});
+          }
+        });
+      });
+    })();
+    return () => { un?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const loadRepos = useCallback(async (page: number, reset: boolean = false) => {
@@ -2966,22 +3428,19 @@ export default function App() {
     setLang("en");
     setHistory([]);
     setLogs([]);
-    
-    setTimeout(() => {
-      window.location.reload();
-    }, 100);
+    setAuthChecked(true);
   };
 
   const handlePushComplete = (result: PushResult) => {
     if (result.success) {
-      addLog(`✓ ${tr("push_success")} — ${result.files_pushed} files, commit ${result.commit_sha?.slice(0, 7)}`);
-      if (result.files_cleaned > 0) addLog(`  ↳ Cleaned ${result.files_cleaned} junk files`);
-      if (result.secrets_blocked > 0) addLog(`  ⚠ ${result.secrets_blocked} secret(s) detected — review your files`);
-      notify(`LidPush — ${tr("push_success")}`, `${result.files_pushed} files pushed to GitHub`);
+      addLog(`[OK] ${tr("push_success")} - ${result.files_pushed} files, commit ${result.commit_sha?.slice(0, 7)}`);
+      if (result.files_cleaned > 0) addLog(`  Cleaned ${result.files_cleaned} junk files`);
+      if (result.secrets_blocked > 0) addLog(`  Warning: ${result.secrets_blocked} secret(s) detected - review your files`);
+      notify(`LidPush - ${tr("push_success")}`, `${result.files_pushed} files pushed to GitHub`);
       loadHistory();
     } else if (result.error && !isForcePushError(result.error)) {
-      addLog(`✗ ${tr("push_failed")}: ${result.error}`);
-      notify(`LidPush — ${tr("push_failed")}`, result.error ?? "");
+      addLog(`[ERROR] ${tr("push_failed")}: ${result.error}`);
+      notify(`LidPush - ${tr("push_failed")}`, result.error ?? "");
     }
   };
 

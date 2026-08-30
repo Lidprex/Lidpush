@@ -75,35 +75,71 @@ export const API = {
   listOrgs: () => api<{ orgs: GitHubOrg[] }>("/github/orgs"),
   
   getRepo: (full_name: string) =>
-    api<Repo>(`/github/repo?full_name=${encodeURIComponent(full_name)}`),
+    api<{ repo: Repo }>(`/github/repo?full_name=${encodeURIComponent(full_name)}`)
+      .then(r => r.repo),
 
-  pushProject: (payload: PushPayload, signal?: AbortSignal) =>
-    api<PushResult>("/push/start", {
+  pushProject: (payload: PushPayload, signal?: AbortSignal) => {
+    const { repo_full_name, local_path, commit_message, upload_mode, keep_files } = payload;
+    return api<PushResult>("/push/upload", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        repo_full_name,
+        local_path,
+        commit_message,
+        upload_mode,
+        force_push: payload.force_push ?? false,
+        keep_files,
+        preview_secrets: payload.preview_secrets,
+        preview_lines_of_code: payload.preview_lines_of_code,
+        preview_total_size_mb: payload.preview_total_size_mb,
+        preview_clean_size_mb: payload.preview_clean_size_mb,
+      }),
       signal,
-    }),
+    });
+  },
     
-  cancelPush: async (repo_full_name: string) => {
-    const { secret } = await getConfig();
+  cancelPush: async () => {
     return api<any>("/push/cancel", {
       method: "POST",
-      body: JSON.stringify({ repo_full_name, secret }),
+      body: JSON.stringify({}),
     });
   },
   
-  scanProject: async (local_path: string) => {
+  scanProject: async (local_path: string, keep_files?: string[]) => {
     const { secret } = await getConfig();
     return api<ScanResult>("/push/scan", {
+      method: "POST",
+      body: JSON.stringify({ local_path, secret, keep_files }),
+    });
+  },
+
+  listProjectFiles: async (local_path: string): Promise<ListedFile[]> => {
+    const { secret } = await getConfig();
+    return api<ListedFile[]>("/push/files", {
       method: "POST",
       body: JSON.stringify({ local_path, secret }),
     });
   },
   
-  getPushHistory: () => api<{ history: PushRecord[] }>("/push/history"),
+  getPushHistory: async () => {
+    const raw = await api<{ history: Array<Record<string, unknown>> }>("/push/history");
+    const history = (raw.history ?? []).map((h) => ({
+      id: h.id as number,
+      repo_name: h.repoName as string,
+      repo_url: (h.repoUrl as string) ?? "",
+      is_private: (h.isPrivate as boolean) ?? false,
+      files_pushed: (h.filesPushed as number) ?? 0,
+      files_cleaned: (h.filesCleaned as number) ?? 0,
+      secrets_blocked: (h.secretsBlocked as number) ?? 0,
+      total_size_mb: (h.totalSizeMb as number) ?? 0,
+      clean_size_mb: (h.cleanSizeMb as number) ?? 0,
+      lines_of_code: (h.linesOfCode as number) ?? 0,
+      created_at: (h.createdAt as string) ?? new Date().toISOString(),
+    })) as PushRecord[];
+    return { history };
+  },
 };
 
-// ── Types ──────────────────────────────────────────────────────────
 export interface GitHubOrg {
   id: number;
   login: string;
@@ -140,6 +176,8 @@ export interface PushPayload {
   clean_before_push: boolean;
   is_private?: boolean;
   force_push?: boolean;
+  upload_mode?: "update" | "replace";
+  keep_files?: string[];
   preview_secrets?: number;
   preview_lines_of_code?: number;
   preview_total_size_mb?: number;
@@ -167,6 +205,11 @@ export interface ScanResult {
   skipped_files: number;
   secrets_found: number;
   lines_of_code: number;
+}
+
+export interface ListedFile {
+  name: string;
+  path: string;
 }
 
 export interface PushRecord {
