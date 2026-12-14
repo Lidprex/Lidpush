@@ -16,32 +16,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use axum::{
-    Router,
-    routing::{get, post},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
+    routing::{get, post},
+    Router,
 };
-use tower_http::cors::{CorsLayer, Any};
 use std::sync::Arc;
 use tauri::AppHandle;
+use tower_http::cors::{Any, CorsLayer};
 
-use crate::{github, auth};
-
-pub const CALLBACK_PORT: u16 = 52189;
+use crate::{auth, github};
 
 #[derive(Clone)]
 pub struct AppState {
     pub secret: String,
     pub handle: AppHandle,
     pub backend_url: String,
+    pub callback_port: u16,
 }
 
 fn resolve_backend_url() -> String {
-    let default = if cfg!(debug_assertions) {
-        "http://localhost:8080"
-    } else {
-        "https://api-lidpush.onrender.com"
-    };
+    let default = "https://api-lidpush.onrender.com";
     std::env::var("LIDPUSH_BACKEND_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -49,14 +44,19 @@ fn resolve_backend_url() -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-pub async fn start(port: u16, secret: String, handle: AppHandle) {
+pub async fn start(port: u16, callback_port: u16, secret: String, handle: AppHandle) {
     let backend_url = resolve_backend_url();
-    log::info!("LidPush internal server on :{} — backend {}", port, backend_url);
+    log::info!(
+        "LidPush internal server on :{} — backend {}",
+        port,
+        backend_url
+    );
 
     let state = Arc::new(AppState {
         secret,
         handle,
         backend_url,
+        callback_port,
     });
 
     let cors = CorsLayer::new()
@@ -65,19 +65,20 @@ pub async fn start(port: u16, secret: String, handle: AppHandle) {
         .allow_headers(Any);
 
     let app: Router = Router::new()
-        .route("/auth/url",         get(auth::get_oauth_url))
-        .route("/auth/callback",    get(auth::oauth_callback))
-        .route("/auth/status",      get(auth::auth_status))
-        .route("/auth/logout",      post(auth::logout))
-        .route("/github/repos",     get(github::list_repos))
-        .route("/github/orgs",      get(github::list_orgs))
-        .route("/github/repo",      get(github::get_repo))
-        .route("/push/upload",      post(github::upload_project))
-        .route("/push/cancel",      post(github::cancel_push))
-        .route("/push/scan",        post(github::scan_project))
-        .route("/push/files",       post(github::list_push_files))
-        .route("/push/history",     get(github::push_history))
-        .route("/health",           get(health))
+        .route("/auth/url", get(auth::get_oauth_url))
+        .route("/auth/callback", get(auth::oauth_callback))
+        .route("/auth/status", get(auth::auth_status))
+        .route("/auth/pat", post(auth::authenticate_pat))
+        .route("/auth/logout", post(auth::logout))
+        .route("/github/repos", get(github::list_repos))
+        .route("/github/orgs", get(github::list_orgs))
+        .route("/github/repo", get(github::get_repo))
+        .route("/push/upload", post(github::upload_project))
+        .route("/push/cancel", post(github::cancel_push))
+        .route("/push/scan", post(github::scan_project))
+        .route("/push/files", post(github::list_push_files))
+        .route("/push/history", get(github::push_history))
+        .route("/health", get(health))
         .layer(cors)
         .with_state(state);
 
@@ -85,18 +86,32 @@ pub async fn start(port: u16, secret: String, handle: AppHandle) {
     let main_listener = tokio::net::TcpListener::bind(&main_addr).await.unwrap();
     log::info!("Internal API listening on {}", main_addr);
 
-    if port == CALLBACK_PORT {
-        axum::serve(main_listener, app).await.unwrap();
-        return;
+    let callback_listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", callback_port))
+        .await
+        .unwrap();
+    log::info!("OAuth callback listener on 127.0.0.1:{}", callback_port);
+
+    let callback_ipv6 = tokio::net::TcpListener::bind(format!("[::1]:{}", callback_port))
+        .await
+        .ok();
+    if callback_ipv6.is_some() {
+        log::info!("OAuth callback listener on [::1]:{}", callback_port);
     }
 
-    let callback_addr = format!("127.0.0.1:{}", CALLBACK_PORT);
-    let callback_listener = tokio::net::TcpListener::bind(&callback_addr).await.unwrap();
-    log::info!("OAuth callback listener on {}", callback_addr);
-
     tokio::select! {
-        _ = axum::serve(main_listener, app.clone()) => {}
-        _ = axum::serve(callback_listener, app) => {}
+        result = axum::serve(main_listener, app.clone()) => {
+            result.unwrap();
+        }
+        result = axum::serve(callback_listener, app.clone()) => {
+            result.unwrap();
+        }
+        _ = async {
+            if let Some(listener) = callback_ipv6 {
+                let _ = axum::serve(listener, app).await;
+            } else {
+                std::future::pending::<()>().await
+            }
+        } => {}
     }
 }
 
