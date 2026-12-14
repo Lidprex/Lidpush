@@ -115,6 +115,19 @@ stored on your machine. The OAuth client secret never leaves the hosted API.
 6. git2 creates the commit and pushes to GitHub over HTTPS.
 7. The hosted API records the push in your history.
 
+### Repositories and search
+
+The workspace selector loads every organization you belong to and keeps paginating
+until a page is empty or repeated; **Show more accounts** reveals the rest.
+Organization repositories are requested with `type=member`, so private member
+repositories are included alongside public ones.
+
+The search box sends its text as `q` to `/github/repos`, which queries GitHub's
+repository search scoped to your account or the selected organization. Results
+are filtered by repository name and full name and refresh as you type, so a repo
+created a moment ago appears without repeated "Load more" clicks. If a backend
+ignores `q`, the app detects the unchanged list and filters the full set locally.
+
 ### Cleanup rules
 
 Skipped by default:
@@ -183,9 +196,11 @@ rewritten, so you can always compare or check out an earlier build.
 A polish release around account discovery and reliability. OAuth now asks for
 `read:org`, organization repositories are queried with `type=member`, and
 organization lists come from the authenticated API instead of a public profile.
-Pagination and search keep fetching until a page is empty or repeated. The
-callback listens on both localhost address families, and the app window is
-focused after login. Rust responsibilities were split into smaller modules.
+The search box now queries GitHub directly and filters results live, so newly
+created repos show up without repeated "Load more" clicks. Pagination keeps
+fetching until a page is empty or repeated. The callback listens on both
+localhost address families, and the app window is focused after login. Rust
+responsibilities were split into smaller modules.
 
 ### v2.0.0
 
