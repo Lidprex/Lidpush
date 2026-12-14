@@ -1,50 +1,86 @@
-use std::path::Path;
+use crate::progress::{self, PushProgressPayload};
+use once_cell::sync::Lazy;
+use regex::Regex;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use tauri::Emitter;
 use walkdir::WalkDir;
-use regex::Regex;
-use once_cell::sync::Lazy;
-use crate::progress::{self, PushProgressPayload};
 
 static SKIP_DIRS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     [
-        ".git", ".svn", ".hg",
+        ".git",
+        ".svn",
+        ".hg",
         ".github",
-        "__pycache__", ".pytest_cache", ".mypy_cache",
-        "node_modules", ".npm", ".yarn", ".pnpm-store",
-        "dist", "build", "target", "out", "bin", "obj",
-        ".next", ".nuxt", ".gatsby",
-        "venv", ".venv", "env", "ENV", "virtualenv",
-        ".gradle", ".m2",
-        "Pods", ".xcworkspace",
-        "site-packages", ".nyc_output", "coverage",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "node_modules",
+        ".npm",
+        ".yarn",
+        ".pnpm-store",
+        "dist",
+        "build",
+        "target",
+        "out",
+        "bin",
+        "obj",
+        ".next",
+        ".nuxt",
+        ".gatsby",
+        "venv",
+        ".venv",
+        "env",
+        "ENV",
+        "virtualenv",
+        ".gradle",
+        ".m2",
+        "Pods",
+        ".xcworkspace",
+        "site-packages",
+        ".nyc_output",
+        "coverage",
         "__MACOSX",
-    ].iter().cloned().collect()
+    ]
+    .iter()
+    .cloned()
+    .collect()
 });
 
 static SKIP_EXTENSIONS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     [
-        ".log", ".tmp", ".bak", ".swp", ".swo",
-        ".pyc", ".pyo", ".pyd", ".so",
-        ".class", ".jar", ".o", ".a", ".lib", ".lock",
-        ".zip", ".tar", ".gz", ".rar", ".7z",
-        ".mp4", ".mp3", ".avi", ".mov", ".mkv",
-        ".ttf", ".woff", ".woff2", ".eot",
-    ].iter().cloned().collect()
+        ".log", ".tmp", ".bak", ".swp", ".swo", ".pyc", ".pyo", ".pyd", ".so", ".class", ".jar",
+        ".o", ".a", ".lib", ".lock", ".zip", ".tar", ".gz", ".rar", ".7z", ".mp4", ".mp3", ".avi",
+        ".mov", ".mkv", ".ttf", ".woff", ".woff2", ".eot",
+    ]
+    .iter()
+    .cloned()
+    .collect()
 });
 
 static SKIP_FILES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     [
-        ".DS_Store", "Thumbs.db", "desktop.ini",
-        "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-        ".env.local", ".env.production", ".env.development",
-    ].iter().cloned().collect()
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+    ]
+    .iter()
+    .cloned()
+    .collect()
 });
 
 fn is_skippable(name: &str, ext: &str, rel: &str, keep: &HashSet<String>) -> bool {
-    if keep.contains(name) || keep.contains(rel) { return false; }
+    if keep.contains(name) || keep.contains(rel) {
+        return false;
+    }
     SKIP_FILES.contains(name) || SKIP_EXTENSIONS.contains(ext)
 }
 
@@ -73,7 +109,6 @@ pub struct SecretMatch {
     pub line: u32,
 }
 
-
 pub fn clean_project(project_path: &str) -> Result<(u32, u32, u32), String> {
     let path = Path::new(project_path);
     if !path.exists() {
@@ -85,10 +120,7 @@ pub fn clean_project(project_path: &str) -> Result<(u32, u32, u32), String> {
     let mut dirs_to_remove: Vec<std::path::PathBuf> = Vec::new();
     let mut files_to_remove: Vec<std::path::PathBuf> = Vec::new();
 
-    for entry in WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
         let entry_path = entry.path();
         let name = entry.file_name().to_str().unwrap_or("");
 
@@ -97,7 +129,8 @@ pub fn clean_project(project_path: &str) -> Result<(u32, u32, u32), String> {
                 dirs_to_remove.push(entry_path.to_path_buf());
             }
         } else if entry.file_type().is_file() {
-            let ext = entry_path.extension()
+            let ext = entry_path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
@@ -130,10 +163,12 @@ fn scan_secrets(path: &Path) -> (u32, u32) {
     let mut count = 0u32;
     let mut lines_of_code = 0u32;
     let text_extensions: HashSet<&str> = [
-        ".js", ".ts", ".jsx", ".tsx", ".py", ".rs", ".go",
-        ".java", ".php", ".rb", ".env", ".yaml", ".yml",
-        ".json", ".toml", ".ini", ".cfg", ".conf",
-    ].iter().cloned().collect();
+        ".js", ".ts", ".jsx", ".tsx", ".py", ".rs", ".go", ".java", ".php", ".rb", ".env", ".yaml",
+        ".yml", ".json", ".toml", ".ini", ".cfg", ".conf",
+    ]
+    .iter()
+    .cloned()
+    .collect();
 
     let mut it = WalkDir::new(path).into_iter();
     loop {
@@ -151,7 +186,8 @@ fn scan_secrets(path: &Path) -> (u32, u32) {
                 continue;
             }
         } else if entry.file_type().is_file() {
-            let ext = file_path.extension()
+            let ext = file_path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
@@ -185,7 +221,11 @@ fn scan_secrets(path: &Path) -> (u32, u32) {
     (count, lines_of_code)
 }
 
-pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_files: &HashSet<String>) -> serde_json::Value {
+pub fn scan_project(
+    project_path: &str,
+    handle: Option<tauri::AppHandle>,
+    keep_files: &HashSet<String>,
+) -> serde_json::Value {
     let path = Path::new(project_path);
     let mut total_files = 0u64;
     let mut clean_files = 0u64;
@@ -197,10 +237,12 @@ pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_f
     let mut lines_of_code = 0u64;
 
     let text_extensions: HashSet<&str> = [
-        ".js", ".ts", ".jsx", ".tsx", ".py", ".rs", ".go",
-        ".java", ".php", ".rb", ".env", ".yaml", ".yml",
-        ".json", ".toml", ".ini", ".cfg", ".conf",
-    ].iter().cloned().collect();
+        ".js", ".ts", ".jsx", ".tsx", ".py", ".rs", ".go", ".java", ".php", ".rb", ".env", ".yaml",
+        ".yml", ".json", ".toml", ".ini", ".cfg", ".conf",
+    ]
+    .iter()
+    .cloned()
+    .collect();
 
     #[derive(serde::Serialize, Clone)]
     struct ScanProgressPayload {
@@ -229,12 +271,14 @@ pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_f
             total_files += 1;
             total_size += sz;
 
-            let ext = entry_path.extension()
+            let ext = entry_path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
 
-            let rel = entry_path.strip_prefix(path)
+            let rel = entry_path
+                .strip_prefix(path)
                 .unwrap_or(entry_path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -254,10 +298,13 @@ pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_f
                             .unwrap_or(entry_path)
                             .to_string_lossy()
                             .to_string();
-                        let _ = h.emit("scan-progress", ScanProgressPayload {
-                            total_files,
-                            current_file: rel_path,
-                        });
+                        let _ = h.emit(
+                            "scan-progress",
+                            ScanProgressPayload {
+                                total_files,
+                                current_file: rel_path,
+                            },
+                        );
                     }
                 }
 
@@ -271,7 +318,10 @@ pub fn scan_project(project_path: &str, handle: Option<tauri::AppHandle>, keep_f
                                     for (_, pattern) in SECRET_PATTERNS.iter() {
                                         if pattern.is_match(&line) {
                                             secrets_found += 1;
-                                            log::warn!("Secret detected in: {}", entry_path.display());
+                                            log::warn!(
+                                                "Secret detected in: {}",
+                                                entry_path.display()
+                                            );
                                             break;
                                         }
                                     }
@@ -330,11 +380,13 @@ pub fn copy_clean_project(
                 count_it.skip_current_dir();
             }
         } else if entry.file_type().is_file() {
-            let ext = entry_path.extension()
+            let ext = entry_path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
-            let rel = entry_path.strip_prefix(src)
+            let rel = entry_path
+                .strip_prefix(src)
                 .unwrap_or(entry_path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -344,15 +396,22 @@ pub fn copy_clean_project(
         }
     }
 
-    progress::emit_log(&handle, "copying", &format!("Copying {} clean files to cache...", total_to_copy));
-    progress::emit_progress(&handle, PushProgressPayload {
-        phase: "copying".into(),
-        current: 0,
-        total: total_to_copy,
-        percent: 0,
-        message: "Preparing clean copy...".into(),
-        file: String::new(),
-    });
+    progress::emit_log(
+        &handle,
+        "copying",
+        &format!("Copying {} clean files to cache...", total_to_copy),
+    );
+    progress::emit_progress(
+        &handle,
+        PushProgressPayload {
+            phase: "copying".into(),
+            current: 0,
+            total: total_to_copy,
+            percent: 0,
+            message: "Preparing clean copy...".into(),
+            file: String::new(),
+        },
+    );
 
     let mut files_cleaned = 0u32;
     let mut copied = 0u64;
@@ -374,8 +433,11 @@ pub fn copy_clean_project(
             if SKIP_DIRS.contains(name) && entry_path != src {
                 it.skip_current_dir();
                 files_cleaned += 1;
-                let rel = entry_path.strip_prefix(src).unwrap_or(entry_path)
-                    .to_string_lossy().to_string();
+                let rel = entry_path
+                    .strip_prefix(src)
+                    .unwrap_or(entry_path)
+                    .to_string_lossy()
+                    .to_string();
                 progress::emit_log(&handle, "cleaning", &format!("Skipped folder: {}", rel));
                 continue;
             }
@@ -386,7 +448,8 @@ pub fn copy_clean_project(
             let sz = entry_path.metadata().map(|m| m.len()).unwrap_or(0);
             total_size += sz;
 
-            let ext = entry_path.extension()
+            let ext = entry_path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e))
                 .unwrap_or_default();
@@ -398,9 +461,20 @@ pub fn copy_clean_project(
                 files_cleaned += 1;
                 junk_skipped += 1;
                 if junk_skipped == 1 || junk_skipped % 25 == 0 {
-                    let rel = entry_path.strip_prefix(src).unwrap_or(entry_path)
-                        .to_string_lossy().to_string();
-                    progress::emit_log(&handle, "cleaning", &format!("Removed junk: {} (+{} more)", rel, junk_skipped.saturating_sub(1)));
+                    let rel = entry_path
+                        .strip_prefix(src)
+                        .unwrap_or(entry_path)
+                        .to_string_lossy()
+                        .to_string();
+                    progress::emit_log(
+                        &handle,
+                        "cleaning",
+                        &format!(
+                            "Removed junk: {} (+{} more)",
+                            rel,
+                            junk_skipped.saturating_sub(1)
+                        ),
+                    );
                 }
                 continue;
             }
@@ -421,14 +495,17 @@ pub fn copy_clean_project(
             if copied == 1 || copied % 5 == 0 || copied == total_to_copy {
                 let pct = progress::phase_percent(copied, total_to_copy);
                 let overall = 5 + (pct as u32 * 60 / 100) as u8;
-                progress::emit_progress(&handle, PushProgressPayload {
-                    phase: "copying".into(),
-                    current: copied,
-                    total: total_to_copy,
-                    percent: overall,
-                    message: format!("Copied {}/{} files", copied, total_to_copy),
-                    file: rel_str.clone(),
-                });
+                progress::emit_progress(
+                    &handle,
+                    PushProgressPayload {
+                        phase: "copying".into(),
+                        current: copied,
+                        total: total_to_copy,
+                        percent: overall,
+                        message: format!("Copied {}/{} files", copied, total_to_copy),
+                        file: rel_str.clone(),
+                    },
+                );
                 progress::emit_log(&handle, "copying", &format!("Copied: {}", rel_str));
             }
         }
@@ -441,7 +518,9 @@ pub fn copy_clean_project(
         s
     };
 
-    let lines_of_code = if skip_secret_scan { preview_loc } else {
+    let lines_of_code = if skip_secret_scan {
+        preview_loc
+    } else {
         let (_, loc) = scan_secrets(dst);
         loc
     };
@@ -486,7 +565,11 @@ pub fn copy_all_overlay(
                 copied += 1;
             }
             if copied % 5 == 0 {
-                progress::emit_log(&handle, "copying", &format!("Copied: {}", rel.to_string_lossy()));
+                progress::emit_log(
+                    &handle,
+                    "copying",
+                    &format!("Copied: {}", rel.to_string_lossy()),
+                );
             }
         }
     }
@@ -513,7 +596,8 @@ pub fn list_project_files(project_path: &str) -> Vec<serde_json::Value> {
                 continue;
             }
         } else if entry.file_type().is_file() {
-            let rel = entry.path()
+            let rel = entry
+                .path()
                 .strip_prefix(&root)
                 .unwrap_or(entry.path())
                 .to_string_lossy()
