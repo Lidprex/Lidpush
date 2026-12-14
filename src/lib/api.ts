@@ -49,7 +49,13 @@ export const API = {
   },
   
   getAuthStatus: () =>
-    api<{ authenticated: boolean; user: GitHubUser | null }>("/auth/status"),
+    api<{ authenticated: boolean; user: GitHubUser | null; repo: string | null }>("/auth/status"),
+
+  authenticatePat: (token: string, repo?: string) =>
+    api<{ user: GitHubUser; repo: string | null }>("/auth/pat", {
+      method: "POST",
+      body: JSON.stringify({ token, repo }),
+    }),
     
   logout: () => api("/auth/logout", { method: "POST" }),
 
@@ -58,7 +64,11 @@ export const API = {
     page?: number;
     per_page?: number;
     visibility?: string;
+    type?: string;
     affiliation?: string;
+    q?: string;
+    sort?: string;
+    direction?: string;
   }) => {
     const q = new URLSearchParams();
     if (params) {
@@ -66,13 +76,23 @@ export const API = {
       if (params.page) q.set("page", String(params.page));
       if (params.per_page) q.set("per_page", String(params.per_page));
       if (params.visibility) q.set("visibility", params.visibility);
+      if (params.type) q.set("type", params.type);
       if (params.affiliation) q.set("affiliation", params.affiliation);
+      if (params.q) q.set("q", params.q);
+      if (params.sort) q.set("sort", params.sort);
+      if (params.direction) q.set("direction", params.direction);
     }
     const qs = q.toString();
     return api<{ repos: Repo[] }>(`/github/repos${qs ? "?" + qs : ""}`);
   },
   
-  listOrgs: () => api<{ orgs: GitHubOrg[] }>("/github/orgs"),
+  listOrgs: (params?: { page?: number; per_page?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.per_page) q.set("per_page", String(params.per_page));
+    const qs = q.toString();
+    return api<{ orgs: GitHubOrg[] }>(`/github/orgs${qs ? "?" + qs : ""}`);
+  },
   
   getRepo: (full_name: string) =>
     api<{ repo: Repo }>(`/github/repo?full_name=${encodeURIComponent(full_name)}`)

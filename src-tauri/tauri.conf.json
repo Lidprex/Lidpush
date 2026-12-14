@@ -1,6 +1,6 @@
 {
   "productName": "LidPush",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "identifier": "com.lidprex.lidpush",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -17,7 +17,8 @@
         "minWidth": 960,
         "minHeight": 620,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
+        "backgroundColor": "#080812",
         "shadow": true,
         "center": true
       }

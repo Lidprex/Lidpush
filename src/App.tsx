@@ -145,9 +145,6 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
         <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.2px", color: "var(--text)" }}>
           LidPush
         </span>
-        <span style={{ fontSize: 11, color: "var(--accent)", fontFamily: "'JetBrains Mono', ui-monospace, monospace", fontWeight: 700, letterSpacing: "0.5px", textTransform: "uppercase" }}>
-          v2.0.0
-        </span>
       </div>
 
       <div data-tauri-drag-region style={{ flex: 1, height: "100%" }} />
@@ -243,6 +240,7 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
               ))}
             </div>
           )}
+
         </div>
 
         {user && (
@@ -370,42 +368,143 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
 }
 
 
-function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void; tr: (k: string) => string }) {
+function AuthScreen({ onAuth, tr }: {
+  onAuth: (user?: GitHubUser | null, repo?: string | null) => void;
+  tr: (k: string) => string;
+}) {
+  const [mode, setMode] = useState<"github" | "pat" | null>(null);
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [successUser, setSuccessUser] = useState<GitHubUser | null>(null);
+  const [successRepo, setSuccessRepo] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [patToken, setPatToken] = useState("");
   const signInInProgressRef = useRef(false);
+  const pollIntervalRef = useRef<number | null>(null);
+  const pollTimeoutRef = useRef<number | null>(null);
+
+  const clearOAuthTimers = useCallback(() => {
+    if (pollIntervalRef.current !== null) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+    if (pollTimeoutRef.current !== null) {
+      clearTimeout(pollTimeoutRef.current);
+      pollTimeoutRef.current = null;
+    }
+  }, []);
+
+  const cancelSignIn = useCallback(async () => {
+    clearOAuthTimers();
+    signInInProgressRef.current = false;
+    setLoading(false);
+    setAuthError(null);
+    await invoke("show_main_window_command");
+  }, [clearOAuthTimers]);
+
+  const completeSignIn = useCallback(async () => {
+    clearOAuthTimers();
+    try {
+      const status = await API.getAuthStatus();
+      if (status.authenticated && status.user) {
+        setSuccessUser(status.user);
+        setSuccessRepo(status.repo);
+        setSuccess(true);
+        setLoading(false);
+        signInInProgressRef.current = false;
+        await invoke("show_main_window_command");
+      }
+    } catch (e) {
+      console.error("Failed to complete authentication:", e);
+    }
+  }, [clearOAuthTimers]);
+
+  useEffect(() => {
+    let unlistenCancel: (() => void) | null = null;
+    let unlistenComplete: (() => void) | null = null;
+    let unlistenError: (() => void) | null = null;
+    listen<any>("lidpush-auth-cancel", cancelSignIn).then(fn => {
+      unlistenCancel = fn;
+    });
+    listen<any>("lidpush-auth-complete", completeSignIn).then(fn => {
+      unlistenComplete = fn;
+    });
+    listen<string>("lidpush-auth-error", (event) => {
+      setAuthError(event.payload || "Authentication failed");
+      setLoading(false);
+      signInInProgressRef.current = false;
+    }).then(fn => {
+      unlistenError = fn;
+    });
+    return () => {
+      clearOAuthTimers();
+      unlistenCancel?.();
+      unlistenComplete?.();
+      unlistenError?.();
+    };
+  }, [cancelSignIn, completeSignIn, clearOAuthTimers]);
 
   const handleSignIn = async () => {
     if (signInInProgressRef.current) return;
     signInInProgressRef.current = true;
     setLoading(true);
+    setAuthError(null);
     try {
-        const result = await API.getOAuthUrl();
-        if (result?.url) {
-            await shellOpen(result.url);
-        }
-      const interval = setInterval(async () => {
-        const status = await API.getAuthStatus();
-        if (status.authenticated) {
-          clearInterval(interval);
-          setSuccessUser(status.user);
-          setSuccess(true);
-          setLoading(false);
-          signInInProgressRef.current = false;
+      const result = await API.getOAuthUrl();
+      if (result?.url) {
+        await shellOpen(result.url);
+      } else {
+        throw new Error("OAuth URL was not returned");
+      }
+      pollIntervalRef.current = window.setInterval(async () => {
+        try {
+          const status = await API.getAuthStatus();
+          if (status.authenticated) {
+            clearOAuthTimers();
+            await invoke("show_main_window_command");
+            setSuccessUser(status.user);
+            setSuccessRepo(status.repo);
+            setSuccess(true);
+            setLoading(false);
+            signInInProgressRef.current = false;
+          }
+        } catch (e) {
+          console.error("Failed to check authentication status:", e);
         }
       }, 500);
-      setTimeout(() => {
-        clearInterval(interval);
+      pollTimeoutRef.current = window.setTimeout(async () => {
+        clearOAuthTimers();
         setLoading(false);
         signInInProgressRef.current = false;
+        await invoke("show_main_window_command");
       }, 120000);
     } catch (e) {
       console.error(e);
+      setAuthError(e instanceof Error ? e.message : String(e));
+      await invoke("show_main_window_command");
       setLoading(false);
       signInInProgressRef.current = false;
     }
-    
+  };
+
+  const handlePatSignIn = async () => {
+    const token = patToken.trim();
+    if (!token) {
+      setAuthError("Paste a personal access token first.");
+      return;
+    }
+    setLoading(true);
+    setAuthError(null);
+    try {
+      const result = await API.authenticatePat(token);
+      setSuccessUser(result.user);
+      setSuccessRepo(result.repo);
+      setSuccess(true);
+    } catch (e) {
+      setAuthError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
   };
 
   if (success) {
@@ -488,7 +587,7 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
           </div>
 
           <button
-            onClick={() => onAuth(successUser)}
+            onClick={() => onAuth(successUser, successRepo)}
             style={{
               width: "100%",
               padding: "12px 0",
@@ -521,6 +620,112 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
     );
   }
 
+  if (mode === "pat") {
+    return (
+      <div style={{
+        flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+        background: "var(--bg)",
+      }}>
+        <div className="fade-in" style={{
+          background: "var(--surface)",
+          border: "1px solid var(--border2)",
+          borderRadius: var_("--radius-lg"),
+          padding: "32px 36px",
+          width: 410,
+          boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
+        }}>
+          <h1 style={{ fontSize: 18, marginBottom: 8, color: "var(--text)" }}>
+            Personal access token
+          </h1>
+          <p style={{ fontSize: 11, lineHeight: 1.5, color: "var(--text2)", marginBottom: 16 }}>
+            Create a fine-grained token on GitHub. Select your personal account or organization,
+            choose repository access, then grant Contents: Read and write and Metadata: Read-only.
+          </p>
+
+          <button
+            onClick={async () => {
+              try {
+                await shellOpen("https://github.com/settings/personal-access-tokens/new");
+              } catch (e) {
+                setAuthError(e instanceof Error ? e.message : String(e));
+              }
+            }}
+            style={{
+              width: "100%", padding: "9px 0", marginBottom: 14,
+              background: "var(--surface2)", border: "1px solid var(--border2)",
+              borderRadius: "var(--radius)", color: "var(--accent)",
+              fontFamily: "inherit", fontSize: 11, fontWeight: 600, cursor: "pointer",
+            }}
+          >
+            Open GitHub token settings
+          </button>
+
+          <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text2)", marginBottom: 6 }}>
+            GitHub personal access token
+          </label>
+          <input
+            type="password"
+            value={patToken}
+            onChange={e => setPatToken(e.target.value)}
+            placeholder="github_pat_..."
+            autoComplete="off"
+            style={{
+              width: "100%", padding: "10px 12px", background: "var(--bg)",
+              border: "1px solid var(--border2)", borderRadius: "var(--radius)",
+              color: "var(--text)", fontFamily: "inherit", fontSize: 12,
+              outline: "none", marginBottom: 14,
+            }}
+          />
+
+          <div style={{
+            padding: "10px 12px", borderRadius: "var(--radius)",
+            background: "var(--surface2)", border: "1px solid var(--border)",
+            fontSize: 10, lineHeight: 1.5, color: "var(--text2)", marginBottom: 14,
+          }}>
+            Required permissions: <strong>Contents (Read and write)</strong> and
+            {" "}<strong>Metadata (Read-only)</strong>. LidPush will identify the token owner
+            and automatically detect the accounts and repositories available to this token.
+          </div>
+
+          {authError && (
+            <p style={{ marginBottom: 12, fontSize: 11, color: "var(--red)", lineHeight: 1.4 }}>
+              {authError}
+            </p>
+          )}
+
+          <button
+            onClick={handlePatSignIn}
+            disabled={loading}
+            style={{
+              width: "100%", padding: "12px 0", background: "var(--accent)",
+              border: "none", borderRadius: "var(--radius)", color: "#fff",
+              fontFamily: "inherit", fontSize: 13, fontWeight: 600,
+              cursor: loading ? "not-allowed" : "pointer",
+              opacity: loading ? 0.65 : 1,
+            }}
+          >
+            {loading ? "Signing in..." : "Sign in with personal token"}
+          </button>
+          <button
+            onClick={() => {
+              setMode(null);
+              setAuthError(null);
+            }}
+            disabled={loading}
+            style={{
+              width: "100%", padding: "10px 0", marginTop: 10,
+              background: "transparent", border: "1px solid var(--border2)",
+              borderRadius: "var(--radius)", color: "var(--text2)",
+              fontFamily: "inherit", fontSize: 12, cursor: "pointer",
+            }}
+          >
+            Back
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{
       flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
@@ -533,18 +738,8 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
         padding: "48px 40px",
         textAlign: "center",
         width: 340,
+        boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
       }}>
-        {/* Logo */}
-        <div style={{ marginBottom: 24 }}>
-          <img src={appIcon} alt="LidPush Logo" width="56" height="56" style={{ margin: "0 auto 12px", objectFit: "contain", display: "block" }} />
-          <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.5px", marginBottom: 4 }}>
-            LidPush
-          </h1>
-          <p style={{ fontSize: 12, color: "var(--text2)" }}>
-            {tr("tagline")}
-          </p>
-        </div>
-
         <button
           onClick={handleSignIn}
           disabled={loading}
@@ -573,9 +768,53 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
           )}
         </button>
 
-        <p style={{ marginTop: 16, fontSize: 11, color: "var(--text3)" }}>
-          {tr("built_by")}
-        </p>
+        <button
+          onClick={() => setMode("pat")}
+          disabled={loading}
+          style={{
+            width: "100%",
+            padding: "12px 0",
+            marginTop: 10,
+            background: "transparent",
+            border: "1px solid var(--border2)",
+            borderRadius: "var(--radius)",
+            color: "var(--text)",
+            fontFamily: "inherit",
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: loading ? "not-allowed" : "pointer",
+            opacity: loading ? 0.65 : 1,
+          }}
+        >
+          Use personal token
+        </button>
+
+        {loading && (
+          <button
+            onClick={cancelSignIn}
+            style={{
+              width: "100%",
+              padding: "10px 0",
+              marginTop: 10,
+              background: "transparent",
+              border: "1px solid var(--border2)",
+              borderRadius: "var(--radius)",
+              color: "var(--text2)",
+              fontFamily: "inherit",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {tr("cancel")}
+          </button>
+        )}
+
+        {authError && (
+          <p style={{ marginTop: 12, fontSize: 11, color: "var(--red)", lineHeight: 1.4 }}>
+            {authError}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -583,10 +822,10 @@ function AuthScreen({ onAuth, tr }: { onAuth: (user?: GitHubUser | null) => void
 
 function Sidebar({
   repos, loading, selected, onSelect, tr,
-  user, orgs, currentWorkspace, onWorkspaceChange,
+  user, orgs, orgsLoading, hasMoreOrgs, onLoadMoreOrgs, currentWorkspace, onWorkspaceChange,
   visibilityFilter, setVisibilityFilter,
   sourceFilter, setSourceFilter,
-  repoPage, hasMoreRepos, loadingMore, onLoadMore,
+  repoPage, hasMoreRepos, loadingMore, onLoadMore, onSearchChange,
 }: {
   repos: Repo[];
   loading: boolean;
@@ -595,6 +834,9 @@ function Sidebar({
   tr: (k: string) => string;
   user: GitHubUser | null;
   orgs: any[];
+  orgsLoading: boolean;
+  hasMoreOrgs: boolean;
+  onLoadMoreOrgs: () => void;
   currentWorkspace: { type: "personal" | "org"; login: string; avatar_url?: string } | null;
   onWorkspaceChange: (ws: { type: "personal" | "org"; login: string; avatar_url?: string }) => void;
   visibilityFilter: "all" | "public" | "private";
@@ -605,13 +847,10 @@ function Sidebar({
   hasMoreRepos: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  onSearchChange: (query: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [showWorkspaceDropdown, setShowWorkspaceDropdown] = useState(false);
-
-  const filtered = repos.filter(r =>
-    r.name.toLowerCase().includes(search.toLowerCase())
-  );
 
   const activeName = currentWorkspace
     ? (currentWorkspace.type === "personal" ? (user?.name || user?.login) : currentWorkspace.login)
@@ -711,6 +950,30 @@ function Sidebar({
                   <span style={{ flex: 1 }}>{org.login}</span>
                 </button>
               ))}
+
+              {!orgsLoading && hasMoreOrgs && (
+                <button
+                  onClick={onLoadMoreOrgs}
+                  style={{
+                    width: "100%", padding: "8px 12px", background: "transparent",
+                    border: "none", color: "var(--accent)", cursor: "pointer",
+                    textAlign: "left", fontSize: 11, fontWeight: 600,
+                  }}
+                >
+                  {tr("show_more_accounts")}
+                </button>
+              )}
+
+              {orgsLoading && (
+                <div style={{
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                  gap: 6, padding: "8px", color: "var(--text3)", fontSize: 10,
+                }}>
+                  <RefreshCw size={10} className="spinner" />
+                  {tr("loading_accounts")}
+                </div>
+              )}
+
             </div>
           )}
         </div>
@@ -729,7 +992,10 @@ function Sidebar({
           <Search size={12} color="var(--text3)" />
           <input
             value={search}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => {
+              setSearch(e.target.value);
+              onSearchChange(e.target.value);
+            }}
             placeholder={tr("search_repos")}
             style={{
               background: "none", border: "none", outline: "none",
@@ -843,7 +1109,7 @@ function Sidebar({
           ))
         ) : (
           <>
-            {filtered.map(repo => (
+            {repos.map(repo => (
               <button
                 key={repo.id}
                 onClick={() => onSelect(repo)}
@@ -891,6 +1157,17 @@ function Sidebar({
                       padding: "1px 4px", borderRadius: 3,
                     }}>
                       {repo.language}
+                    </span>
+                  )}
+                  {repo.private && (
+                    <span style={{
+                      fontSize: 8,
+                      color: "var(--yellow)",
+                      background: "rgba(217,164,65,0.12)",
+                      padding: "1px 4px",
+                      borderRadius: 3,
+                    }}>
+                      {tr("private")}
                     </span>
                   )}
                 </div>
@@ -3016,6 +3293,13 @@ function getLogColor(log: string) {
 }
 
 function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => string }) {
+  const [tab, setTab] = useState<"how" | "about">("how");
+  const links = [
+    { label: tr("website"), url: "https://lidpush.onrender.com" },
+    { label: tr("documentation"), url: "https://lidprex.onrender.com/docs" },
+    { label: tr("report_issue"), url: "https://lidprex.onrender.com/support/report?product=lidpush" },
+  ];
+
   return (
     <div
       onClick={onClose}
@@ -3063,38 +3347,102 @@ function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => st
           </button>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12, paddingRight: 4 }}>
-          {[
-            { title: tr("help_step_1_title"), desc: tr("help_step_1_desc"), icon: <Search size={14} color="var(--accent)" /> },
-            { title: tr("help_step_2_title"), desc: tr("help_step_2_desc"), icon: <FolderOpen size={14} color="var(--accent3)" /> },
-            { title: tr("help_step_3_title"), desc: tr("help_step_3_desc"), icon: <Upload size={14} color="var(--green)" /> },
-            { title: tr("help_step_4_title"), desc: tr("help_step_4_desc"), icon: <Shield size={14} color="var(--yellow)" /> },
-          ].map((step, idx) => (
-            <div
-              key={idx}
+        <div style={{ display: "flex", gap: 6, padding: 3, background: "var(--surface2)", borderRadius: 8 }}>
+          {(["how", "about"] as const).map(item => (
+            <button
+              key={item}
+              onClick={() => setTab(item)}
               style={{
-                display: "flex",
-                gap: 12,
-                background: "var(--surface2)",
-                border: "1px solid var(--border)",
-                borderRadius: 10,
-                padding: "10px 12px",
+                flex: 1,
+                padding: "8px 10px",
+                border: "none",
+                borderRadius: 6,
+                background: tab === item ? "var(--surface3)" : "transparent",
+                color: tab === item ? "var(--accent)" : "var(--text2)",
+                fontFamily: "inherit",
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: "pointer",
               }}
             >
-              <div style={{
-                width: 28, height: 28, borderRadius: 6,
-                background: "var(--surface3)",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                flexShrink: 0,
-              }}>
-                {step.icon}
+              {tr(item === "how" ? "help_tab_how" : "help_tab_about")}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12, paddingRight: 4 }}>
+          {tab === "how" ? (
+            [
+              { title: tr("help_step_1_title"), desc: tr("help_step_1_desc"), icon: <Search size={14} color="var(--accent)" /> },
+              { title: tr("help_step_2_title"), desc: tr("help_step_2_desc"), icon: <FolderOpen size={14} color="var(--accent3)" /> },
+              { title: tr("help_step_3_title"), desc: tr("help_step_3_desc"), icon: <Upload size={14} color="var(--green)" /> },
+              { title: tr("help_step_4_title"), desc: tr("help_step_4_desc"), icon: <Shield size={14} color="var(--yellow)" /> },
+            ].map((step, idx) => (
+              <div
+                key={idx}
+                style={{
+                  display: "flex",
+                  gap: 12,
+                  background: "var(--surface2)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 10,
+                  padding: "10px 12px",
+                }}
+              >
+                <div style={{
+                  width: 28, height: 28, borderRadius: 6,
+                  background: "var(--surface3)",
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                  flexShrink: 0,
+                }}>
+                  {step.icon}
+                </div>
+                <div>
+                  <h4 style={{ fontSize: 11, fontWeight: 600, color: "var(--text)", margin: "0 0 2px 0" }}>{step.title}</h4>
+                  <p style={{ fontSize: 10, color: "var(--text2)", lineHeight: 1.4, margin: 0 }}>{step.desc}</p>
+                </div>
               </div>
-              <div>
-                <h4 style={{ fontSize: 11, fontWeight: 600, color: "var(--text)", margin: "0 0 2px 0" }}>{step.title}</h4>
-                <p style={{ fontSize: 10, color: "var(--text2)", lineHeight: 1.4, margin: 0 }}>{step.desc}</p>
+            ))
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 14 }}>
+              <img src={appIcon} alt="LidPush" width={72} height={72} style={{ objectFit: "contain" }} />
+              <div style={{ textAlign: "center" }}>
+                <h3 style={{ margin: 0, fontSize: 16, color: "var(--text)" }}>LidPush</h3>
+                <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--text2)" }}>
+                  {tr("app_version")} 2.0.1
+                </p>
+                <p style={{ margin: "8px 0 0", fontSize: 11, color: "var(--text2)" }}>
+                  {tr("made_by")} Lidprex Labs
+                </p>
+              </div>
+              <p style={{ margin: 0, fontSize: 10, color: "var(--text2)", lineHeight: 1.5, textAlign: "center" }}>
+                {tr("about_app_desc")}
+              </p>
+              <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 8 }}>
+                {links.map(link => (
+                  <button
+                    key={link.label}
+                    onClick={() => shellOpen(link.url)}
+                    style={{
+                      width: "100%",
+                      padding: "10px 12px",
+                      background: "var(--surface2)",
+                      border: "1px solid var(--border)",
+                      borderRadius: 8,
+                      color: "var(--accent)",
+                      fontFamily: "inherit",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      textAlign: "left",
+                    }}
+                  >
+                    {link.label}
+                  </button>
+                ))}
               </div>
             </div>
-          ))}
+          )}
         </div>
 
         <button
@@ -3116,13 +3464,16 @@ function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => st
 }
 
 function WorkspaceSelectScreen({
-  user, orgs, orgsLoading, tr, onSelect
+  user, orgs, orgsLoading, hasMoreOrgs, showAllAccounts, tr, onSelect, onLoadMore
 }: {
   user: GitHubUser;
   orgs: any[];
   orgsLoading: boolean;
+  hasMoreOrgs: boolean;
+  showAllAccounts: boolean;
   tr: (k: string) => string;
   onSelect: (ws: { type: "personal" | "org"; login: string; avatar_url?: string }) => void;
+  onLoadMore: () => void;
 }) {
   return (
     <div style={{
@@ -3176,7 +3527,7 @@ function WorkspaceSelectScreen({
             <ChevronRight size={16} color="var(--text3)" />
           </button>
 
-          {orgs.map(org => (
+          {(showAllAccounts ? orgs : orgs.slice(0, 1)).map(org => (
             <button
               key={org.id}
               onClick={() => onSelect({ type: "org", login: org.login, avatar_url: org.avatar_url })}
@@ -3210,8 +3561,22 @@ function WorkspaceSelectScreen({
               padding: "10px 0", color: "var(--text3)", fontSize: 11,
             }}>
               <RefreshCw size={12} className="spinner" color="var(--accent)" />
-              <span>Loading organizations...</span>
+              <span>{tr("loading_accounts")}</span>
             </div>
+          )}
+
+          {!orgsLoading && !showAllAccounts && (hasMoreOrgs || orgs.length > 1) && (
+            <button
+              onClick={onLoadMore}
+              style={{
+                width: "100%", padding: "10px 0", background: "transparent",
+                border: "1px solid var(--border2)", borderRadius: "var(--radius)",
+                color: "var(--accent)", fontFamily: "inherit", fontSize: 11,
+                fontWeight: 600, cursor: "pointer",
+              }}
+            >
+              {tr("show_more_accounts")}
+            </button>
           )}
         </div>
       </div>
@@ -3226,13 +3591,17 @@ export default function App() {
 
   const [user, setUser] = useState<GitHubUser | null>(null);
   const [authed, setAuthed] = useState(false);
-  const [authChecked, setAuthChecked] = useState(false);
+  const [authChecked, setAuthChecked] = useState(true);
   const [showHelp, setShowHelp] = useState(false);
 
   const [orgs, setOrgs] = useState<any[]>([]);
   const [orgsLoading, setOrgsLoading] = useState(false);
+  const [orgPage, setOrgPage] = useState(1);
+  const [hasMoreOrgs, setHasMoreOrgs] = useState(false);
   const [currentWorkspace, setCurrentWorkspace] = useState<{ type: "personal" | "org"; login: string; avatar_url?: string } | null>(null);
   const [showWorkspaceSelect, setShowWorkspaceSelect] = useState(false);
+  const [showAllAccounts, setShowAllAccounts] = useState(false);
+  const [restrictedRepo, setRestrictedRepo] = useState<string | null>(null);
 
   const [repos, setRepos] = useState<Repo[]>([]);
   const [reposLoading, setReposLoading] = useState(false);
@@ -3240,6 +3609,7 @@ export default function App() {
   const [repoPage, setRepoPage] = useState(1);
   const [hasMoreRepos, setHasMoreRepos] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [repoSearch, setRepoSearch] = useState("");
 
   const [visibilityFilter, setVisibilityFilter] = useState<"all" | "public" | "private">("all");
   const [sourceFilter, setSourceFilter] = useState<"all" | "owner" | "contributor">("all");
@@ -3249,6 +3619,44 @@ export default function App() {
 
   const addLog = (msg: string) =>
     setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+
+  const loadOrgsPage = async (page: number, reset: boolean = false): Promise<any[]> => {
+    const perPage = 100;
+    setOrgsLoading(true);
+    try {
+      const res = await API.listOrgs({ page, per_page: perPage });
+      const fetched = res.orgs || [];
+      setOrgs(prev => {
+        if (reset) return fetched;
+        const ids = new Set(prev.map(org => org.id));
+        return [...prev, ...fetched.filter(org => !ids.has(org.id))];
+      });
+      setOrgPage(page);
+      setHasMoreOrgs(fetched.length >= perPage);
+      return fetched;
+    } finally {
+      setOrgsLoading(false);
+    }
+  };
+
+  const loadAllOrgs = async (): Promise<any[]> => {
+    const all: any[] = [];
+    let page = 1;
+    let reset = true;
+
+    while (page <= 50) {
+      const fetched = await loadOrgsPage(page, reset);
+      if (fetched.length === 0) break;
+      const existingIds = new Set(all.map(org => org.id));
+      const newOrgs = fetched.filter(org => !existingIds.has(org.id));
+      if (newOrgs.length === 0) break;
+      all.push(...newOrgs);
+      reset = false;
+      page += 1;
+    }
+
+    return all;
+  };
 
   const loadHistory = useCallback(() => {
     API.getPushHistory()
@@ -3269,14 +3677,21 @@ export default function App() {
     };
   }, []);
 
-  const checkWorkspaceFlow = async (loggedInUser: GitHubUser) => {
+  const checkWorkspaceFlow = async (loggedInUser: GitHubUser, repoName?: string | null) => {
     setUser(loggedInUser);
+    if (repoName) {
+      setRestrictedRepo(repoName);
+      setShowWorkspaceSelect(false);
+      setOrgs([]);
+      setCurrentWorkspace({ type: "personal", login: loggedInUser.login, avatar_url: loggedInUser.avatar_url });
+      setAuthed(true);
+      return;
+    }
+    setRestrictedRepo(null);
     setShowWorkspaceSelect(true);
-    setOrgsLoading(true);
+    setShowAllAccounts(false);
     try {
-      const res = await API.listOrgs();
-      const userOrgs = res.orgs || [];
-      setOrgs(userOrgs);
+      const userOrgs = await loadAllOrgs();
       if (userOrgs.length === 0) {
         setShowWorkspaceSelect(false);
         setCurrentWorkspace({ type: "personal", login: loggedInUser.login, avatar_url: loggedInUser.avatar_url });
@@ -3287,8 +3702,6 @@ export default function App() {
       setShowWorkspaceSelect(false);
       setCurrentWorkspace({ type: "personal", login: loggedInUser.login, avatar_url: loggedInUser.avatar_url });
       setAuthed(true);
-    } finally {
-      setOrgsLoading(false);
     }
   };
 
@@ -3299,7 +3712,7 @@ export default function App() {
         const s = await API.getAuthStatus();
         if (stopped) return;
         if (s.authenticated && s.user) {
-          checkWorkspaceFlow(s.user).then(() => setAuthChecked(true));
+          checkWorkspaceFlow(s.user, s.repo).then(() => setAuthChecked(true));
           return;
         }
         // Not signed in — show the sign-in screen right away.
@@ -3316,26 +3729,9 @@ export default function App() {
     return () => { stopped = true; };
   }, []);
 
-  // Deep link handoff: the browser opened lidpush:// and the Rust side stored
-  // the app token — re-check auth so the SPA flips to the dashboard.
-  useEffect(() => {
-    let un: (() => void) | null = null;
-    (async () => {
-      un = await listen<any>("lidpush-auth-complete", () => {
-        API.getAuthStatus().then(status => {
-          if (status.authenticated && status.user) {
-            setUser(status.user);
-            checkWorkspaceFlow(status.user).then(() => {});
-          }
-        });
-      });
-    })();
-    return () => { un?.(); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const loadRepos = useCallback(async (page: number, reset: boolean = false) => {
+  const loadRepos = useCallback(async (page: number, reset: boolean = false, query: string = "") => {
     if (!currentWorkspace) return;
+    if (restrictedRepo) return;
     if (page === 1) {
       setReposLoading(true);
     } else {
@@ -3351,10 +3747,14 @@ export default function App() {
 
       const res = await API.listRepos({
         org,
+        type: currentWorkspace.type === "org" ? "member" : undefined,
         page,
-        per_page: 30,
+        per_page: 100,
         visibility,
         affiliation,
+        q: query || undefined,
+        sort: "updated",
+        direction: "desc",
       });
 
       const fetched = res.repos || [];
@@ -3367,7 +3767,7 @@ export default function App() {
           return [...prev, ...newRepos];
         });
       }
-      setHasMoreRepos(fetched.length >= 30);
+      setHasMoreRepos(!query && fetched.length >= 100);
       setRepoPage(page);
     } catch (e) {
       console.error("Failed to load repos:", e);
@@ -3376,21 +3776,178 @@ export default function App() {
       setReposLoading(false);
       setLoadingMore(false);
     }
-  }, [currentWorkspace, visibilityFilter, sourceFilter]);
+  }, [currentWorkspace, restrictedRepo, visibilityFilter, sourceFilter]);
+
+  const loadAllRepos = useCallback(async () => {
+    if (!currentWorkspace) return;
+
+    if (restrictedRepo) {
+      setReposLoading(true);
+      try {
+        const repo = await API.getRepo(restrictedRepo);
+        setRepos([repo]);
+        setSelectedRepo(repo);
+        setRepoPage(1);
+        setHasMoreRepos(false);
+      } catch (e) {
+        console.error("Failed to load the selected repository:", e);
+        setRepos([]);
+        setSelectedRepo(null);
+        setHasMoreRepos(false);
+      } finally {
+        setReposLoading(false);
+      }
+      return;
+    }
+
+    if (!repoSearch.trim()) {
+      setReposLoading(true);
+      setLoadingMore(false);
+      const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
+      const visibility = visibilityFilter !== "all" ? visibilityFilter : undefined;
+      const affiliation = currentWorkspace.type === "personal"
+        ? (sourceFilter === "owner" ? "owner" : sourceFilter === "contributor" ? "collaborator,organization_member" : undefined)
+        : undefined;
+      const allRepos: Repo[] = [];
+      let page = 1;
+      try {
+        while (page <= 50) {
+          const res = await API.listRepos({
+            org,
+            type: currentWorkspace.type === "org" ? "member" : undefined,
+            page,
+            per_page: 100,
+            visibility,
+            affiliation,
+            sort: "updated",
+            direction: "desc",
+          });
+          const fetched = res.repos || [];
+          if (fetched.length === 0) break;
+          const existingIds = new Set(allRepos.map(repo => repo.id));
+          const newRepos = fetched.filter(repo => !existingIds.has(repo.id));
+          if (newRepos.length === 0) break;
+          allRepos.push(...newRepos);
+          page += 1;
+        }
+        setRepos(allRepos);
+        setRepoPage(page - 1);
+        setHasMoreRepos(false);
+      } catch (e) {
+        console.error("Failed to load repos:", e);
+        setRepos([]);
+        setHasMoreRepos(false);
+      } finally {
+        setReposLoading(false);
+      }
+      return;
+    }
+
+    setReposLoading(true);
+    setLoadingMore(false);
+    const query = repoSearch.trim().toLowerCase();
+    const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
+    const visibility = visibilityFilter !== "all" ? visibilityFilter : undefined;
+    const affiliation = currentWorkspace.type === "personal"
+      ? (sourceFilter === "owner" ? "owner" : sourceFilter === "contributor" ? "collaborator,organization_member" : undefined)
+      : undefined;
+
+    try {
+      const searchResults: Repo[] = [];
+      const baseParams = {
+        org,
+        type: currentWorkspace.type === "org" ? "member" : undefined,
+        per_page: 100,
+        visibility,
+        affiliation,
+        sort: "updated",
+        direction: "desc",
+      };
+      const [firstSearch, firstUnfiltered] = await Promise.all([
+        API.listRepos({
+          ...baseParams,
+          page: 1,
+          q: repoSearch.trim(),
+        }),
+        API.listRepos({
+          ...baseParams,
+          page: 1,
+        }),
+      ]);
+      const firstSearchRepos = firstSearch.repos || [];
+      const firstUnfilteredRepos = firstUnfiltered.repos || [];
+      const searchIgnored = firstSearchRepos.length > 0
+        && firstSearchRepos.length === firstUnfilteredRepos.length
+        && firstSearchRepos.every((repo, index) => repo.id === firstUnfilteredRepos[index]?.id);
+
+      if (!searchIgnored) {
+        searchResults.push(...firstSearchRepos);
+        let page = 2;
+        while (page <= 50 && firstSearchRepos.length >= 100) {
+          const res = await API.listRepos({
+            ...baseParams,
+            page,
+            q: repoSearch.trim(),
+          });
+          const fetched = res.repos || [];
+          searchResults.push(...fetched);
+          if (fetched.length < 100) break;
+          page += 1;
+        }
+      }
+
+      const matchingSearchResults = searchResults.filter(repo =>
+        repo.name.toLowerCase().includes(query)
+        || repo.full_name.toLowerCase().includes(query)
+      );
+
+      if (matchingSearchResults.length > 0) {
+        setRepos(matchingSearchResults);
+      } else {
+        const allRepos: Repo[] = [];
+        let page = 1;
+        while (page <= 50) {
+          const res = await API.listRepos({
+            ...baseParams,
+            page,
+          });
+          const fetched = res.repos || [];
+          allRepos.push(...fetched);
+          if (fetched.length < 100) break;
+          page += 1;
+        }
+        setRepos(allRepos.filter(repo =>
+          repo.name.toLowerCase().includes(query)
+          || repo.full_name.toLowerCase().includes(query)
+        ));
+      }
+      setRepoPage(1);
+      setHasMoreRepos(false);
+    } catch (e) {
+      console.error("Failed to search repos:", e);
+      setRepos([]);
+      setHasMoreRepos(false);
+    } finally {
+      setReposLoading(false);
+    }
+  }, [currentWorkspace, restrictedRepo, repoSearch, loadRepos, visibilityFilter, sourceFilter]);
 
   useEffect(() => {
     if (!authed || !currentWorkspace) return;
-    loadRepos(1, true);
-  }, [authed, currentWorkspace, visibilityFilter, sourceFilter, loadRepos]);
+    const timer = window.setTimeout(() => {
+      loadAllRepos();
+    }, repoSearch ? 250 : 0);
+    return () => window.clearTimeout(timer);
+  }, [authed, currentWorkspace, visibilityFilter, sourceFilter, repoSearch, loadAllRepos]);
 
   useEffect(() => {
     if (!authed) return;
     loadHistory();
   }, [authed, loadHistory]);
 
-  const handleAuth = (loggedInUser?: GitHubUser | null) => {
+  const handleAuth = (loggedInUser?: GitHubUser | null, repoName?: string | null) => {
     if (loggedInUser) {
-      checkWorkspaceFlow(loggedInUser);
+      checkWorkspaceFlow(loggedInUser, repoName);
     } else {
       API.getAuthStatus().then(status => {
         if (status.authenticated && status.user) {
@@ -3424,6 +3981,7 @@ export default function App() {
     setSelectedRepo(null);
     setCurrentWorkspace(null);
     setShowWorkspaceSelect(false);
+    setRestrictedRepo(null);
     setOrgs([]);
     setLang("en");
     setHistory([]);
@@ -3467,7 +4025,10 @@ export default function App() {
             user={user}
             orgs={orgs}
             orgsLoading={orgsLoading}
+            hasMoreOrgs={hasMoreOrgs}
+            showAllAccounts={showAllAccounts}
             tr={tr}
+            onLoadMore={() => setShowAllAccounts(true)}
             onSelect={(ws) => {
               setCurrentWorkspace(ws);
               setAuthed(true);
@@ -3487,6 +4048,9 @@ export default function App() {
             tr={tr}
             user={user}
             orgs={orgs}
+            orgsLoading={orgsLoading}
+            hasMoreOrgs={hasMoreOrgs}
+            onLoadMoreOrgs={() => loadOrgsPage(orgPage + 1)}
             currentWorkspace={currentWorkspace}
             onWorkspaceChange={(ws) => {
               setCurrentWorkspace(ws);
@@ -3499,7 +4063,8 @@ export default function App() {
             repoPage={repoPage}
             hasMoreRepos={hasMoreRepos}
             loadingMore={loadingMore}
-            onLoadMore={() => loadRepos(repoPage + 1)}
+            onLoadMore={() => loadRepos(repoPage + 1, false, repoSearch)}
+            onSearchChange={setRepoSearch}
           />
           <MainPanel
             repo={selectedRepo}
