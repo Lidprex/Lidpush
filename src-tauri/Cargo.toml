@@ -1,13 +1,13 @@
 [package]
 name = "lidpush"
-version = "2.0.0"
+version = "2.0.1"
 description = "LidPush — Smart GitHub Sync by Lidprex Labs"
 authors = ["Lidprex Labs"]
 edition = "2021"
 
 [dependencies]
 # Core Tauri
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
