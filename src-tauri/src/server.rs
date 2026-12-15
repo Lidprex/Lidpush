@@ -16,14 +16,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use axum::{
-    http::{HeaderMap, StatusCode},
+    body::Body,
+    extract::State as AxumState,
+    http::{HeaderMap, Request, StatusCode},
+    middleware::{from_fn_with_state, Next},
     response::IntoResponse,
     routing::{get, post},
     Router,
 };
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tauri::AppHandle;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{auth, github};
 
@@ -33,9 +37,10 @@ pub struct AppState {
     pub handle: AppHandle,
     pub backend_url: String,
     pub callback_port: u16,
+    pub push_cancelled: Arc<AtomicBool>,
 }
 
-fn resolve_backend_url() -> String {
+pub fn resolve_backend_url() -> String {
     let default = "https://api-lidpush.onrender.com";
     std::env::var("LIDPUSH_BACKEND_URL")
         .ok()
@@ -57,12 +62,19 @@ pub async fn start(port: u16, callback_port: u16, secret: String, handle: AppHan
         handle,
         backend_url,
         callback_port,
+        push_cancelled: Arc::new(AtomicBool::new(false)),
     });
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::list([
+            "tauri://localhost".parse().unwrap(),
+            "http://tauri.localhost".parse().unwrap(),
+        ]))
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+        ])
+        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::HeaderName::from_static("x-lidpush-secret")]);
 
     let app: Router = Router::new()
         .route("/auth/url", get(auth::get_oauth_url))
@@ -79,6 +91,7 @@ pub async fn start(port: u16, callback_port: u16, secret: String, handle: AppHan
         .route("/push/files", post(github::list_push_files))
         .route("/push/history", get(github::push_history))
         .route("/health", get(health))
+        .route_layer(from_fn_with_state(state.clone(), require_local_secret))
         .layer(cors)
         .with_state(state);
 
@@ -125,4 +138,23 @@ pub fn verify_secret(headers: &HeaderMap, secret: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|v| v == secret)
         .unwrap_or(false)
+}
+
+async fn require_local_secret(
+    AxumState(state): AxumState<Arc<AppState>>,
+    request: Request<Body>,
+    next: Next,
+) -> impl IntoResponse {
+    let path = request.uri().path();
+    if matches!(path, "/health" | "/auth/callback") {
+        return next.run(request).await;
+    }
+    if !verify_secret(request.headers(), &state.secret) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": "invalid local API secret" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
