@@ -1,10 +1,63 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use git2::{
+    Cred, Direction, FetchOptions, ObjectFormat, PushOptions, RemoteCallbacks, Repository,
+    RepositoryInitOptions, Signature,
+};
+use zeroize::Zeroizing;
 
 use super::super::{validate_local_path, PushResult};
 use crate::cleaner;
 use crate::progress::{self, PushProgressPayload};
 
-pub(super) fn do_local_push(
+fn work_dir_for(path: &Path) -> Result<PathBuf, String> {
+    let folder_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    Ok(std::env::temp_dir().join(format!(
+        "{}_lidpush_push_{}_{}",
+        folder_name,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+fn init_work_repo(path: &Path, format: ObjectFormat) -> Result<Repository, String> {
+    if path.exists() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    std::fs::create_dir_all(path).map_err(|e| format!("Failed to create work directory: {}", e))?;
+
+    let mut options = RepositoryInitOptions::new();
+    options.object_format(format);
+    Repository::init_opts(path, &options).map_err(|e| e.to_string())
+}
+
+fn detect_remote_object_format(repo: &Repository, token: &str) -> Option<ObjectFormat> {
+    let token = Zeroizing::new(token.to_string());
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |_url, _username, _cred| {
+        Cred::userpass_plaintext("x-access-token", token.as_str())
+    });
+
+    let mut remote = repo.find_remote("origin").ok()?;
+    let mut connection = remote
+        .connect_auth(Direction::Push, Some(callbacks), None)
+        .ok()?;
+    connection.remote().object_format().ok()
+}
+
+fn is_sha256_format_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("unknown remote object format") && error.contains("sha256")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_once(
     src: &str,
     repo_full_name: &str,
     default_branch: &str,
@@ -12,6 +65,7 @@ pub(super) fn do_local_push(
     commit_msg: &str,
     force: bool,
     keep: &HashSet<String>,
+    clean_before_push: bool,
     preview_secrets: u32,
     preview_loc: u32,
     preview_total: u32,
@@ -19,40 +73,43 @@ pub(super) fn do_local_push(
     user_name: &str,
     user_email: &str,
     handle: &Option<tauri::AppHandle>,
+    work_dir: &Path,
+    format: ObjectFormat,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<PushResult, String> {
-    use git2::{Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
-
-    let validated = validate_local_path(src)?;
-    let path = validated.as_path();
-    if !path.exists() {
-        return Err("Local path does not exist".to_string());
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("Push cancelled".to_string());
     }
-
-    let folder_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("project");
-    let work_dir = std::env::temp_dir().join(format!("{}_lidpush_push", folder_name));
-    if work_dir.exists() {
-        let _ = std::fs::remove_dir_all(&work_dir);
-    }
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("Failed to create work directory: {}", e))?;
-    let work_str = work_dir.to_str().ok_or("Invalid temp path")?.to_string();
-
     progress::emit_log(handle, "git", "Preparing git working copy...");
-    let repo = Repository::init(&work_str).map_err(|e| e.to_string())?;
+    let repo = init_work_repo(work_dir, format)?;
+    let work_str = work_dir.to_str().ok_or("Invalid temp path")?.to_string();
     let remote_url = format!("https://github.com/{}.git", repo_full_name);
-    repo.remote_set_url("origin", &remote_url)
-        .map_err(|e| e.to_string())?;
+    match repo.find_remote("origin") {
+        Ok(_) => {
+            repo.remote_set_url("origin", &remote_url)
+                .map_err(|e| e.to_string())?;
+        }
+        Err(_) => {
+            repo.remote("origin", &remote_url)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if format == ObjectFormat::Sha1 {
+        if let Some(remote_format) = detect_remote_object_format(&repo, token) {
+            if remote_format != format {
+                return Err("unknown remote object format 'sha256'".to_string());
+            }
+        }
+    }
 
     let remote_ref = format!("refs/remotes/origin/{}", default_branch);
     let mut parent_oid: Option<git2::Oid> = None;
     if !force {
         let mut fetch_cb = RemoteCallbacks::new();
-        let token_fetch = token.to_string();
+        let token_fetch = Zeroizing::new(token.to_string());
         fetch_cb.credentials(move |_url, _username, _cred| {
-            Cred::userpass_plaintext("x-access-token", &token_fetch)
+            Cred::userpass_plaintext("x-access-token", token_fetch.as_str())
         });
         let mut fetch_opts = FetchOptions::new();
         fetch_opts.remote_callbacks(fetch_cb);
@@ -85,7 +142,12 @@ pub(super) fn do_local_push(
             preview_secrets,
             preview_loc,
             keep,
+            clean_before_push,
         )?;
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_dir_all(work_dir);
+        return Err("Push cancelled".to_string());
+    }
     let (lines_of_code, blocked) = if skip_scan {
         (preview_loc, preview_secrets)
     } else {
@@ -119,6 +181,10 @@ pub(super) fn do_local_push(
     let commit_oid = repo
         .commit(Some("HEAD"), &sig, &sig, commit_msg, &tree, &parent_refs)
         .map_err(|e| e.to_string())?;
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_dir_all(work_dir);
+        return Err("Push cancelled".to_string());
+    }
     let head = repo
         .find_commit(commit_oid)
         .and_then(|c| {
@@ -131,9 +197,13 @@ pub(super) fn do_local_push(
 
     progress::emit_log(handle, "pushing", "Uploading to GitHub (git2, local)...");
     let mut callbacks = RemoteCallbacks::new();
-    let token_push = token.to_string();
+    let token_push = Zeroizing::new(token.to_string());
+    let cancel_transfer = cancelled.clone();
+    callbacks.transfer_progress(move |_| {
+        !cancel_transfer.load(Ordering::SeqCst)
+    });
     callbacks.credentials(move |_url, _username, _cred| {
-        Cred::userpass_plaintext("x-access-token", &token_push)
+        Cred::userpass_plaintext("x-access-token", token_push.as_str())
     });
     let was_rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rejected_flag = was_rejected.clone();
@@ -161,7 +231,7 @@ pub(super) fn do_local_push(
         }
     })?;
 
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let _ = std::fs::remove_dir_all(work_dir);
     progress::emit_log(
         handle,
         "pushing",
@@ -190,4 +260,109 @@ pub(super) fn do_local_push(
         commit_sha: Some(commit_sha),
         error: None,
     })
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) fn do_local_push(
+    src: &str,
+    repo_full_name: &str,
+    default_branch: &str,
+    token: &str,
+    commit_msg: &str,
+    force: bool,
+    keep: &HashSet<String>,
+    clean_before_push: bool,
+    preview_secrets: u32,
+    preview_loc: u32,
+    preview_total: u32,
+    preview_clean: u32,
+    user_name: &str,
+    user_email: &str,
+    handle: &Option<tauri::AppHandle>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<PushResult, String> {
+    let validated = validate_local_path(src)?;
+    let work_dir = work_dir_for(validated.as_path())?;
+    let _cleanup = TempDirGuard(work_dir.clone());
+
+    let run = |format| {
+        push_once(
+            src,
+            repo_full_name,
+            default_branch,
+            token,
+            commit_msg,
+            force,
+            keep,
+            clean_before_push,
+            preview_secrets,
+            preview_loc,
+            preview_total,
+            preview_clean,
+            user_name,
+            user_email,
+            handle,
+            &work_dir,
+            format,
+            cancelled,
+        )
+    };
+
+    match run(ObjectFormat::Sha1) {
+        Ok(result) => Ok(result),
+        Err(error) if is_sha256_format_error(&error) => {
+            progress::emit_log(
+                handle,
+                "git",
+                "Remote uses SHA-256; rebuilding working copy with SHA-256 objects...",
+            );
+            run(ObjectFormat::Sha256)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_work_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lidpush_{}_{}_{}",
+            name,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn initializes_sha1_repository() {
+        let path = test_work_dir("sha1");
+        let repo = init_work_repo(&path, ObjectFormat::Sha1).unwrap();
+        assert!(repo.path().exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn initializes_sha256_repository() {
+        let path = test_work_dir("sha256");
+        let repo = init_work_repo(&path, ObjectFormat::Sha256).unwrap();
+        assert!(repo.path().exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn detects_sha256_format_error() {
+        assert!(is_sha256_format_error(
+            "unknown remote object format 'sha256'; class=Invalid"
+        ));
+        assert!(!is_sha256_format_error("authentication failed"));
+    }
 }

@@ -15,6 +15,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod detect;
 mod push;
 mod repos;
 mod session;
@@ -27,8 +28,8 @@ use std::path::PathBuf;
 pub use push::{cancel_push, list_push_files, scan_project, upload_project};
 pub use repos::{get_repo, list_orgs, list_repos, push_history};
 pub use session::{
-    delete_token, get_auth_mode, get_github_user, get_pat_repo, get_stored_token, store_pat,
-    store_pat_repo, store_token, validate_github_repo,
+    delete_token, get_auth_mode, get_github_user, get_pat_repo, get_stored_token,
+    redact, remove_legacy_session_file, store_pat, store_pat_repo, store_token, validate_github_repo,
 };
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -57,6 +58,8 @@ pub struct UploadRequest {
     #[serde(default)]
     pub force_push: Option<bool>,
     pub keep_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub clean_before_push: Option<bool>,
     pub preview_secrets: Option<u32>,
     pub preview_lines_of_code: Option<u32>,
     pub preview_total_size_mb: Option<u32>,
@@ -167,32 +170,7 @@ pub(super) async fn relay(
     }
 }
 
-pub(super) async fn relay_list(
-    resp: Result<reqwest::Response, reqwest::Error>,
-    key: &str,
-) -> axum::response::Response {
-    match resp {
-        Ok(r) => {
-            let status = r.status();
-            let body: serde_json::Value = r
-                .json()
-                .await
-                .unwrap_or_else(|_| serde_json::json!({ "error": "bad GitHub response" }));
-            if status.is_success() {
-                (status, axum::Json(serde_json::json!({ key: body }))).into_response()
-            } else {
-                (status, axum::Json(body)).into_response()
-            }
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            axum::Json(serde_json::json!({ "error": format!("GitHub unreachable: {}", e) })),
-        )
-            .into_response(),
-    }
-}
-
-pub(super) async fn relay_object(
+pub(super) async fn relay_wrapped(
     resp: Result<reqwest::Response, reqwest::Error>,
     key: &str,
 ) -> axum::response::Response {

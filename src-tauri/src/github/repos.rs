@@ -7,55 +7,47 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    build_gh_query, get_auth_mode, get_github_user, get_stored_token, http_client, relay,
-    relay_list, relay_object, relay_search, AuthMode,
+    build_gh_query, get_auth_mode, get_stored_token, http_client, relay, relay_search,
+    relay_wrapped, AuthMode,
 };
 use crate::server::AppState;
+
+fn unauthorized() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": "not authenticated" })),
+    )
+        .into_response()
+}
 
 pub async fn list_repos(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+        return unauthorized();
     };
+
     if get_auth_mode() == AuthMode::Pat {
-        if let Some(search) = params.get("q").filter(|v| !v.trim().is_empty()) {
-            let login = match get_github_user(&token).await {
-                Ok(user) => user.login,
-                Err(error) => {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        axum::Json(serde_json::json!({ "error": error })),
-                    )
-                        .into_response();
-                }
-            };
-            let scope = params
-                .get("org")
-                .map(|org| format!("org:{org}"))
-                .unwrap_or_else(|| format!("user:{login}"));
-            let query = format!("{} {}", search.trim(), scope);
+        if let Some(q) = params.get("q").map(|q| q.trim()).filter(|q| !q.is_empty()) {
+            let query = format!("{} in:name", q);
+            let mut search_params = build_gh_query(&params)
+                .into_iter()
+                .filter(|(key, _)| matches!(*key, "sort" | "direction" | "per_page" | "page"))
+                .collect::<Vec<_>>();
+            search_params.push(("q", query.as_str()));
             return relay_search(
                 http_client()
                     .get("https://api.github.com/search/repositories")
                     .bearer_auth(token)
                     .header(reqwest::header::USER_AGENT, "LidPush")
-                    .query(&[
-                        ("q", query.as_str()),
-                        ("sort", "updated"),
-                        ("order", "desc"),
-                        ("per_page", "100"),
-                    ])
+                    .query(&search_params)
                     .send()
                     .await,
             )
             .await;
         }
+
         let org = params.get("org").map(String::as_str);
         let url = if let Some(org) = org {
             format!(
@@ -69,7 +61,7 @@ pub async fn list_repos(
             .into_iter()
             .filter(|(key, _)| *key != "org" && *key != "q")
             .collect::<Vec<_>>();
-        return relay_list(
+        return relay_wrapped(
             http_client()
                 .get(url)
                 .bearer_auth(token)
@@ -97,14 +89,10 @@ pub async fn list_orgs(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+        return unauthorized();
     };
     if get_auth_mode() == AuthMode::Pat {
-        return relay_list(
+        return relay_wrapped(
             http_client()
                 .get("https://api.github.com/user/orgs")
                 .bearer_auth(token)
@@ -132,11 +120,7 @@ pub async fn get_repo(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+        return unauthorized();
     };
     let full_name = params.get("full_name").cloned().unwrap_or_default();
     if get_auth_mode() == AuthMode::Pat {
@@ -147,7 +131,7 @@ pub async fn get_repo(
             )
                 .into_response();
         };
-        return relay_object(
+        return relay_wrapped(
             http_client()
                 .get(format!(
                     "https://api.github.com/repos/{}/{}",
@@ -175,11 +159,7 @@ pub async fn get_repo(
 
 pub async fn push_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(token) = get_stored_token() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response();
+        return unauthorized();
     };
     relay(
         http_client()

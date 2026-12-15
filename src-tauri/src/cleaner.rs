@@ -97,68 +97,6 @@ static SECRET_PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     ]
 });
 
-pub struct CleanResult {
-    pub files_removed: u32,
-    pub dirs_removed: u32,
-    pub secrets_found: Vec<SecretMatch>,
-}
-
-pub struct SecretMatch {
-    pub file: String,
-    pub pattern_name: String,
-    pub line: u32,
-}
-
-pub fn clean_project(project_path: &str) -> Result<(u32, u32, u32), String> {
-    let path = Path::new(project_path);
-    if !path.exists() {
-        return Err("Path does not exist".to_string());
-    }
-
-    let mut files_cleaned = 0u32;
-
-    let mut dirs_to_remove: Vec<std::path::PathBuf> = Vec::new();
-    let mut files_to_remove: Vec<std::path::PathBuf> = Vec::new();
-
-    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-        let entry_path = entry.path();
-        let name = entry.file_name().to_str().unwrap_or("");
-
-        if entry.file_type().is_dir() {
-            if SKIP_DIRS.contains(name) && entry_path != path {
-                dirs_to_remove.push(entry_path.to_path_buf());
-            }
-        } else if entry.file_type().is_file() {
-            let ext = entry_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e))
-                .unwrap_or_default();
-
-            if SKIP_FILES.contains(name) || SKIP_EXTENSIONS.contains(ext.as_str()) {
-                files_to_remove.push(entry_path.to_path_buf());
-            }
-        }
-    }
-
-    for f in files_to_remove {
-        if std::fs::remove_file(&f).is_ok() {
-            files_cleaned += 1;
-        }
-    }
-
-    dirs_to_remove.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-    for d in dirs_to_remove {
-        if std::fs::remove_dir_all(&d).is_ok() {
-            files_cleaned += 1;
-        }
-    }
-
-    let (secrets_blocked, lines_of_code) = scan_secrets(path);
-
-    Ok((files_cleaned, secrets_blocked, lines_of_code))
-}
-
 fn scan_secrets(path: &Path) -> (u32, u32) {
     let mut count = 0u32;
     let mut lines_of_code = 0u32;
@@ -354,6 +292,7 @@ pub fn copy_clean_project(
     preview_secrets: u32,
     preview_loc: u32,
     keep_files: &HashSet<String>,
+    clean_before_push: bool,
 ) -> Result<(u32, u32, u32, u32, u32, u32), String> {
     use std::fs;
     let src = Path::new(src_path);
@@ -376,7 +315,7 @@ pub fn copy_clean_project(
         let entry_path = entry.path();
         let name = entry.file_name().to_str().unwrap_or("");
         if entry.file_type().is_dir() {
-            if SKIP_DIRS.contains(name) && entry_path != src {
+            if clean_before_push && SKIP_DIRS.contains(name) && entry_path != src {
                 count_it.skip_current_dir();
             }
         } else if entry.file_type().is_file() {
@@ -457,7 +396,7 @@ pub fn copy_clean_project(
             let rel_copy = entry_path.strip_prefix(src).map_err(|e| e.to_string())?;
             let rel_str_copy = rel_copy.to_string_lossy().replace('\\', "/");
 
-            if is_skippable(name, &ext, &rel_str_copy, keep_files) {
+            if clean_before_push && is_skippable(name, &ext, &rel_str_copy, keep_files) {
                 files_cleaned += 1;
                 junk_skipped += 1;
                 if junk_skipped == 1 || junk_skipped % 25 == 0 {
@@ -511,18 +450,10 @@ pub fn copy_clean_project(
         }
     }
 
-    let secrets_blocked = if skip_secret_scan {
-        preview_secrets
+    let (secrets_blocked, lines_of_code) = if skip_secret_scan {
+        (preview_secrets, preview_loc)
     } else {
-        let (s, _) = scan_secrets(dst);
-        s
-    };
-
-    let lines_of_code = if skip_secret_scan {
-        preview_loc
-    } else {
-        let (_, loc) = scan_secrets(dst);
-        loc
+        scan_secrets(dst)
     };
 
     Ok((
@@ -533,48 +464,6 @@ pub fn copy_clean_project(
         (clean_size / 1_048_576) as u32,
         copied as u32,
     ))
-}
-
-pub fn copy_all_overlay(
-    src_path: &str,
-    dst_path: &str,
-    handle: Option<tauri::AppHandle>,
-) -> Result<u32, String> {
-    use std::fs;
-    let src = Path::new(src_path);
-    let dst = Path::new(dst_path);
-
-    if !src.exists() {
-        return Err("Source path does not exist".to_string());
-    }
-
-    fs::create_dir_all(dst).map_err(|e| format!("Failed to create destination folder: {}", e))?;
-
-    let mut copied = 0u32;
-    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
-        let entry_path = entry.path();
-        let rel = entry_path.strip_prefix(src).unwrap_or(entry_path);
-        if entry.file_type().is_dir() {
-            let _ = fs::create_dir_all(dst.join(rel));
-        } else if entry.file_type().is_file() {
-            let dest_file = dst.join(rel);
-            if let Some(parent) = dest_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::copy(entry_path, &dest_file).is_ok() {
-                copied += 1;
-            }
-            if copied % 5 == 0 {
-                progress::emit_log(
-                    &handle,
-                    "copying",
-                    &format!("Copied: {}", rel.to_string_lossy()),
-                );
-            }
-        }
-    }
-
-    Ok(copied)
 }
 
 pub fn list_project_files(project_path: &str) -> Vec<serde_json::Value> {

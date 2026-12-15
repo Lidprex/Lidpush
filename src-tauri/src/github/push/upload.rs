@@ -5,6 +5,7 @@ use axum::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::super::{
     delete_token, get_stored_token, http_client, push_error, push_unauthorized, PushResult,
@@ -35,6 +36,8 @@ pub async fn upload_project(
         )
             .into_response();
     }
+
+    state.push_cancelled.store(false, Ordering::SeqCst);
 
     let Some(jwt) = get_stored_token() else {
         return push_unauthorized("Not authenticated");
@@ -104,6 +107,7 @@ pub async fn upload_project(
     let force = req.force_push.unwrap_or(false) || upload_mode == "replace";
     let keep_vec = req.keep_files.clone().unwrap_or_default();
     let keep: HashSet<String> = keep_vec.iter().cloned().collect();
+    let clean_before_push = req.clean_before_push.unwrap_or(true);
     let preview_secrets = req.preview_secrets.unwrap_or(0);
     let preview_loc = req.preview_lines_of_code.unwrap_or(0);
     let preview_total = req.preview_total_size_mb.unwrap_or(0);
@@ -111,6 +115,8 @@ pub async fn upload_project(
     let local_path = req.local_path.clone();
     let repo_full_name_for_record = repo_full_name.clone();
     let handle = state.handle.clone();
+    let push_cancelled = state.push_cancelled.clone();
+    state.push_cancelled.store(false, Ordering::SeqCst);
 
     let pushed = tokio::task::spawn_blocking(move || {
         do_local_push(
@@ -121,6 +127,7 @@ pub async fn upload_project(
             &commit_message,
             force,
             &keep,
+            clean_before_push,
             preview_secrets,
             preview_loc,
             preview_total,
@@ -128,6 +135,7 @@ pub async fn upload_project(
             &user_name,
             &user_email,
             &Some(handle.clone()),
+            &push_cancelled,
         )
     })
     .await;
@@ -137,6 +145,10 @@ pub async fn upload_project(
         Ok(Err(e)) => return push_error(&e),
         Err(e) => return push_error(&e.to_string()),
     };
+
+    if state.push_cancelled.load(Ordering::SeqCst) {
+        return push_error("Push cancelled");
+    }
 
     let report = http_client()
         .post(format!("{}/api/push/record", state.backend_url))
@@ -169,7 +181,8 @@ pub async fn upload_project(
     (StatusCode::OK, axum::Json(result)).into_response()
 }
 
-pub async fn cancel_push() -> impl IntoResponse {
+pub async fn cancel_push(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.push_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({ "success": true })),

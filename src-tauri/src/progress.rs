@@ -35,19 +35,6 @@ pub fn emit_log(handle: &Option<AppHandle>, phase: &str, message: &str) {
     }
 }
 
-pub fn emit_alert(handle: &Option<AppHandle>, alert_type: &str, title: &str, body: &str) {
-    if let Some(h) = handle {
-        let _ = h.emit(
-            "push-alert",
-            serde_json::json!({
-                "type": alert_type,
-                "title": title,
-                "body": body,
-            }),
-        );
-    }
-}
-
 pub fn phase_percent(current: u64, total: u64) -> u8 {
     if total == 0 {
         return 0;
