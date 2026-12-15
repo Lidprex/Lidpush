@@ -69,6 +69,7 @@ export const API = {
     q?: string;
     sort?: string;
     direction?: string;
+    signal?: AbortSignal;
   }) => {
     const q = new URLSearchParams();
     if (params) {
@@ -83,7 +84,7 @@ export const API = {
       if (params.direction) q.set("direction", params.direction);
     }
     const qs = q.toString();
-    return api<{ repos: Repo[] }>(`/github/repos${qs ? "?" + qs : ""}`);
+    return api<{ repos: Repo[] }>(`/github/repos${qs ? "?" + qs : ""}`, { signal: params?.signal });
   },
   
   listOrgs: (params?: { page?: number; per_page?: number }) => {
@@ -99,7 +100,15 @@ export const API = {
       .then(r => r.repo),
 
   pushProject: (payload: PushPayload, signal?: AbortSignal) => {
-    const { repo_full_name, local_path, commit_message, upload_mode, keep_files } = payload;
+    const {
+      repo_full_name,
+      local_path,
+      commit_message,
+      upload_mode,
+      keep_files,
+      clean_before_push,
+      is_private,
+    } = payload;
     return api<PushResult>("/push/upload", {
       method: "POST",
       body: JSON.stringify({
@@ -109,6 +118,8 @@ export const API = {
         upload_mode,
         force_push: payload.force_push ?? false,
         keep_files,
+        clean_before_push,
+        is_private,
         preview_secrets: payload.preview_secrets,
         preview_lines_of_code: payload.preview_lines_of_code,
         preview_total_size_mb: payload.preview_total_size_mb,
@@ -186,6 +197,19 @@ export interface Repo {
   language: string | null;
   stargazers_count: number;
   default_branch: string;
+}
+
+export interface RepoDetectionCandidate {
+  full_name: string;
+  owner: string;
+  name: string;
+  html_url: string;
+  source: string;
+}
+
+export interface RepoDetectionResult {
+  candidate: RepoDetectionCandidate | null;
+  suggested_query: string | null;
 }
 
 export interface PushPayload {
