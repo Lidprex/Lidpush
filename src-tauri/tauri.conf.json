@@ -1,6 +1,6 @@
 {
   "productName": "LidPush",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "identifier": "com.lidprex.lidpush",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' ipc: https://api.github.com https://res.cloudinary.com https://avatars.githubusercontent.com https://github.com https://lidpush.onrender.com https://lidprex.onrender.com https://lidprex-labs.onrender.com; connect-src 'self' ipc: http://127.0.0.1:* http://localhost:* https://api.github.com https://res.cloudinary.com https://avatars.githubusercontent.com https://github.com https://lidpush.onrender.com https://lidprex.onrender.com https://lidprex-labs.onrender.com; img-src 'self' data: blob: https://res.cloudinary.com https://avatars.githubusercontent.com https://github.com https://lidpush.onrender.com https://lidprex.onrender.com https://lidprex-labs.onrender.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     }
   },
   "plugins": {
@@ -37,12 +37,22 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Lidprex",
+    "category": "DeveloperTool",
+    "copyright": "Copyright © 2026 Lidprex. All rights reserved.",
+    "shortDescription": "Smart GitHub Sync by Lidprex",
+    "longDescription": "LidPush cleans dependencies, build artifacts, and secret patterns in a temporary copy before pushing your project to GitHub.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "scripts/nsis-hooks.nsh"
+      }
+    }
   }
 }
