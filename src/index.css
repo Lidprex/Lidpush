@@ -114,3 +114,114 @@ button, input, textarea, select {
 .pulse {
   animation: scalePulse 2.2s infinite ease-in-out;
 }
+
+/* Log panel collapse / expand rail */
+.log-panel-rail {
+  position: absolute;
+  inset: 0;
+  width: 40px;
+  border: none;
+  background: transparent;
+  color: var(--text2);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 12px 0;
+  font-family: inherit;
+  transition: background-color 0.18s ease, color 0.18s ease, opacity 0.2s ease;
+}
+
+.log-panel-rail:hover {
+  background: rgba(77, 124, 254, 0.08);
+  color: var(--text);
+}
+
+.log-rail-icon-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text2);
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.log-panel-rail:hover .log-rail-icon-wrap {
+  background: rgba(77, 124, 254, 0.14);
+  border-color: rgba(77, 124, 254, 0.4);
+  color: var(--accent);
+  transform: translateX(-2px);
+}
+
+.log-collapse-btn {
+  padding: 8px 6px;
+  background: none;
+  border: none;
+  color: var(--text3);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  border-radius: 6px;
+  transition: color 0.15s ease, background-color 0.15s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.log-collapse-btn:hover {
+  color: var(--accent);
+  background: rgba(77, 124, 254, 0.08);
+  transform: translateX(2px);
+}
+
+/* Inline center repository cards & modal link cards */
+.inline-repo-card {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+  color: var(--text);
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.inline-repo-card:hover {
+  background: var(--surface3);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.help-link-card {
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.help-link-card:hover {
+  background: var(--surface3);
+  border-color: var(--accent);
+  color: var(--accent);
+}
