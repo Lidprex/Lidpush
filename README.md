@@ -9,8 +9,7 @@ You choose a folder and a repository; LidPush works on a temporary copy, strips
 dependencies, build output and common secret patterns, then commits the clean
 tree with git2. Your original folder is never rewritten.
 
-**v2.0.1** · Apache-2.0 · built by [Lidprex](https://lidprex.onrender.com),
-a [Lidprex](https://lidprex.onrender.com) project.
+**v2.1.0** — Apache-2.0 — built by [Lidprex](https://lidprex.onrender.com).
 
 ---
 
@@ -33,6 +32,8 @@ Two push modes:
 - **Replace** — builds a fresh root commit and force-pushes the clean tree.
   Use it only when you want the remote branch to mirror your local folder.
 
+New in 2.1.0: automatic Windows Explorer right-click integration (with the app icon and uninstall cleanup), smart repository detection across project manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`), `README.md`, and `.git/config` with inline search fallback, no startup sign-in screen flash, a dynamic state-aware system tray menu, scoped fast repository search across OAuth and PAT modes, SHA-1/SHA-256 `git2` remote support, hardened Windows Credential Manager token storage (with legacy `session.dat` removal), a smooth animated collapsible Activity Log rail, and Updates/Changelog & Lidprex links inside the Help & About dialog.
+
 ---
 
 ## How it fits together
@@ -54,6 +55,16 @@ secret, the database and the push-history records. The desktop app asks it for a
 short-lived push credential, then talks to `github.com` directly over HTTPS.
 No OAuth client secret is shipped in this repository.
 
+### Security model (desktop app)
+
+- GitHub tokens are stored in **Windows Credential Manager** (keyring/DPAPI-backed storage on Windows). LidPush removes legacy `session.dat` token data when migrating older installs.
+- GitHub communication is over **HTTPS**.
+- The local API is bound to **127.0.0.1** on an OS-assigned free port and requires a per-launch secret header (`x-lidpush-secret`).
+- The OAuth callback uses a dedicated local port (`52189`) on IPv4/IPv6 localhost so the hosted redirect can reach the running app.
+- Sensitive token values are redacted from logs and zeroized in memory where applicable.
+
+LidPush does not claim that every local artifact is encrypted; the model is intentionally specific: Windows Credential Manager for token storage, HTTPS in transit, and a protected loopback-only local API.
+
 ### Where things live
 
 ```text
@@ -69,7 +80,8 @@ src-tauri/src/
   auth/                   OAuth, PAT, status, logout, callback pages
   github.rs               GitHub module facade
   github/repos.rs         Repo, org and search handlers
-  github/session.rs       Local session file
+  github/session.rs       Token storage/migration helpers
+  github/detect.rs        README/Git metadata repo detection
   github/push/            Scan, local git2 push, upload and cancel
   cleaner.rs              Ignore rules and secret detection
   progress.rs             Push progress events
@@ -99,21 +111,20 @@ You can sign in with a fine-grained GitHub token instead. If you want to limit
 the app to one repository, enter that repository in the PAT screen; otherwise
 the token's own permissions decide what appears in the repo list.
 
-The token is kept locally in `%LOCALAPPDATA%\LidPush\session.dat` with light
-obfuscation. It is not encrypted on disk, so treat it like any other credential
-stored on your machine. The OAuth client secret never leaves the hosted API.
+The token is stored in Windows Credential Manager. Legacy local session-file token data from older builds is removed during migration. The OAuth client secret never leaves the hosted API.
 
 ---
 
 ## Pushing a project
 
-1. Pick a local folder and a repository.
-2. The app requests a one-time push credential and branch facts from the hosted API.
-3. Files are copied into a temporary directory and cleaned there.
-4. A preview reports skipped folders, clean size, LOC and secret matches.
-5. `Update` fetches the remote branch first; `Replace` starts from a fresh root.
-6. git2 creates the commit and pushes to GitHub over HTTPS.
-7. The hosted API records the push in your history.
+1. Pick a local folder and a repository (or launch LidPush from Windows Explorer for a folder).
+2. LidPush automatically attempts smart repository detection from `README.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`, and `.git/config`; if no match is confirmed, you can search inline right in the main view.
+3. The app requests a one-time push credential and branch facts from the hosted API.
+4. Files are copied into a temporary directory and cleaned there.
+5. A preview reports skipped folders, clean size, LOC and secret matches.
+6. `Update` fetches the remote branch first; `Replace` starts from a fresh root.
+7. git2 creates the commit and pushes to GitHub over HTTPS (SHA-1 and SHA-256 remotes are supported).
+8. The hosted API records the push in your history.
 
 ### Repositories and search
 
@@ -124,9 +135,7 @@ repositories are included alongside public ones.
 
 The search box sends its text as `q` to `/github/repos`, which queries GitHub's
 repository search scoped to your account or the selected organization. Results
-are filtered by repository name and full name and refresh as you type, so a repo
-created a moment ago appears without repeated "Load more" clicks. If a backend
-ignores `q`, the app detects the unchanged list and filters the full set locally.
+are filtered by repository name and full name and refresh as you type, with debounce and cache invalidation after relevant account/push changes. This keeps newly created repositories visible without repeated "Load more" clicks. If a backend ignores `q`, the app detects the unchanged list and filters the full set locally.
 
 ### Cleanup rules
 
@@ -147,10 +156,10 @@ until you remove it or explicitly keep the file in the preview.
 ## Local API and boundaries
 
 The React UI does not talk to GitHub directly. It calls an Axum server that is
-bound to `127.0.0.1` on a random port chosen at launch. The port is returned to
+bound to `127.0.0.1` on an OS-assigned free port chosen at launch. The port is returned to
 the UI through Tauri IPC, and every request must carry a fresh per-launch
 `x-lidpush-secret` header. The OAuth callback uses the separate fixed port
-`52189` so the hosted redirect can find the running app.
+`52189` on IPv4/IPv6 localhost so the hosted redirect can find the running app.
 
 Main route groups:
 
@@ -167,6 +176,18 @@ service it calls for coordination is the LidPush API at
 
 ---
 
+## Windows Explorer integration
+
+On Windows, Explorer integration is enabled automatically with the LidPush app icon and top placement for folders and folder backgrounds:
+
+- **LidPush — Scan & Push this folder**
+
+The action launches LidPush with the selected folder path, validates it, runs smart repository detection across `README.md`, project manifests, and `.git/config`, and opens the push workflow (or falls back to inline repository search if no repository matches). The registry entries are cleaned up automatically on uninstall.
+
+You can also view release **Updates / Changelog** and **Lidprex** links anytime inside the **Help & About** dialog.
+
+---
+
 ## Run it from source
 
 Requirements: Node.js 20+, a stable Rust toolchain, and the Windows WebView2 /
@@ -177,6 +198,10 @@ npm install
 npm run tauri dev      # hot reload for React and Rust
 npm run tauri build    # release installer under src-tauri/target/release/bundle/
 ```
+
+Useful project docs:
+- `CHANGELOG.md` — full release history
+- `README.md` — project overview and setup
 
 Normal users do not need any configuration. For development, two environment
 variables can override the defaults:
@@ -191,8 +216,13 @@ variables can override the defaults:
 Older releases stay available as Git tags and GitHub releases. Nothing here is
 rewritten, so you can always compare or check out an earlier build.
 
+### v2.1.0
+
+A workflow, UX, and security update. Startup waits for session and workspace checks before rendering the sign-in screen to prevent flashing. Windows Explorer folder integration is enabled automatically with the app icon and top placement (and cleaned up on uninstall), and smart detection reads `README.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`, and `.git/config` with an inline center repository search fallback. Repository search is scoped and fast across both OAuth and PAT modes, the system tray menu dynamically switches between `Login`, `Cancel Login`, and `Logout`, and `git2` pushes support both SHA-1 and SHA-256 remotes. Token security is hardened with Windows Credential Manager storage, legacy `session.dat` removal, memory zeroization, log redaction, and CSP, while the UI adds an animated collapsible Activity Log rail plus Updates/Changelog and Lidprex links inside the Help & About dialog.
+
 ### v2.0.1
 
+Published 2026-12-14 as [tag `2.0.1`](https://github.com/Lidprex/Lidpush/releases/tag/2.0.1).
 A polish release around account discovery and reliability. OAuth now asks for
 `read:org`, organization repositories are queried with `type=member`, and
 organization lists come from the authenticated API instead of a public profile.
