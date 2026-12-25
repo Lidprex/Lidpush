@@ -159,6 +159,13 @@ fn scan_secrets(path: &Path) -> (u32, u32) {
     (count, lines_of_code)
 }
 
+/// A linked worktree is a second checkout of the same project.
+fn is_git_worktree(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".git"))
+        .map(|marker| marker.replace('\\', "/").contains("/worktrees/"))
+        .unwrap_or(false)
+}
+
 pub fn scan_project(
     project_path: &str,
     handle: Option<tauri::AppHandle>,
@@ -188,6 +195,8 @@ pub fn scan_project(
         current_file: String,
     }
 
+    // Emitting per file count floods the UI on very large folders.
+    let mut last_emit = std::time::Instant::now();
     let mut it = WalkDir::new(path).into_iter();
     loop {
         let entry = match it.next() {
@@ -197,6 +206,14 @@ pub fn scan_project(
         };
         let entry_path = entry.path();
         let name = entry.file_name().to_str().unwrap_or("");
+
+        if name == ".git" && entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_type().is_dir() && entry.path() != path && is_git_worktree(entry.path()) {
+            it.skip_current_dir();
+            continue;
+        }
 
         if entry.file_type().is_dir() {
             if SKIP_DIRS.contains(name) && entry_path != path {
@@ -230,7 +247,8 @@ pub fn scan_project(
                 clean_size += sz;
 
                 if let Some(ref h) = handle {
-                    if total_files % 10 == 0 {
+                    if last_emit.elapsed().as_millis() >= 100 {
+                        last_emit = std::time::Instant::now();
                         let rel_path = entry_path
                             .strip_prefix(path)
                             .unwrap_or(entry_path)
@@ -314,6 +332,14 @@ pub fn copy_clean_project(
         };
         let entry_path = entry.path();
         let name = entry.file_name().to_str().unwrap_or("");
+
+        if name == ".git" && entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_type().is_dir() && entry.path() != src && is_git_worktree(entry.path()) {
+            count_it.skip_current_dir();
+            continue;
+        }
         if entry.file_type().is_dir() {
             if clean_before_push && SKIP_DIRS.contains(name) && entry_path != src {
                 count_it.skip_current_dir();
@@ -367,6 +393,14 @@ pub fn copy_clean_project(
         };
         let entry_path = entry.path();
         let name = entry.file_name().to_str().unwrap_or("");
+
+        if name == ".git" && entry.file_type().is_file() {
+            continue;
+        }
+        if entry.file_type().is_dir() && entry.path() != src && is_git_worktree(entry.path()) {
+            it.skip_current_dir();
+            continue;
+        }
 
         if entry.file_type().is_dir() {
             if SKIP_DIRS.contains(name) && entry_path != src {

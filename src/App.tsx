@@ -1,3 +1,4 @@
+import { useRepos } from "./useRepos";
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import appIcon from "./icon.png";
@@ -16,6 +17,7 @@ import {
   Square, Check, AlertCircle, Globe, Zap, History,
   HelpCircle, PanelRightClose, PanelRightOpen,
   Building2, BookOpen, Bug, ExternalLink, ArrowRight,
+  Home
 } from "lucide-react";
 
 function tf(tr: (k: string) => string, key: string, fallback: string): string {
@@ -101,7 +103,8 @@ function toKeepSet(tokens: string[]): Set<string> {
   return new Set(tokens.map(t => t.toLowerCase()).filter(Boolean));
 }
 
-function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
+function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp, onHome }: {
+  onHome?: () => void;
   lang: Lang;
   onLangChange: (l: Lang) => void;
   user: GitHubUser | null;
@@ -156,6 +159,16 @@ function Titlebar({ lang, onLangChange, user, onLogout, t: tr, onShowHelp }: {
 
       <div data-tauri-drag-region style={{ flex: 1, height: "100%" }} />
       <div style={{ display: "flex", alignItems: "center", gap: 8, height: "100%" }}>
+        {user && (
+          <button
+            onClick={onHome}
+            title="Home"
+            aria-label="Home"
+            style={{ background: "transparent", border: "none", width: 28, height: 28, cursor: "pointer", color: "inherit" }}
+          >
+            <Home size={14} />
+          </button>
+        )}
         {user && (
           <button
             onClick={onShowHelp}
@@ -847,6 +860,8 @@ function AuthScreen({ onAuth, tr }: {
   );
 }
 
+const PAGE_SIZE = 50;
+
 function Sidebar({
   repos, loading, selected, onSelect, tr,
   user, orgs, orgsLoading, hasMoreOrgs, onLoadMoreOrgs, currentWorkspace, onWorkspaceChange,
@@ -883,6 +898,9 @@ function Sidebar({
     ? (currentWorkspace.type === "personal" ? (user?.name || user?.login) : currentWorkspace.login)
     : "";
   const activeAvatar = currentWorkspace?.avatar_url || user?.avatar_url;
+
+  const [shown, setShown] = useState(PAGE_SIZE);
+  useEffect(() => setShown(PAGE_SIZE), [searchQuery, visibilityFilter, sourceFilter]);
 
   return (
     <div style={{
@@ -1126,7 +1144,15 @@ function Sidebar({
         )}
       </div>
 
-      <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
+      <div
+        style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}
+        onScroll={e => {
+          const list = e.currentTarget;
+          if (list.scrollHeight - list.scrollTop - list.clientHeight < 200) {
+            setShown(n => Math.min(n + PAGE_SIZE, repos.length));
+          }
+        }}
+      >
         {loading && repoPage === 1 ? (
           Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="skeleton" style={{ height: 56, marginBottom: 4 }} />
@@ -1137,7 +1163,7 @@ function Sidebar({
           </div>
         ) : (
           <>
-            {repos.map(repo => (
+            {repos.slice(0, shown).map(repo => (
               <button
                 key={repo.id}
                 onClick={() => onSelect(repo)}
@@ -1535,11 +1561,12 @@ function PushProgressModal({
   );
 }
 
-function MainPanel({
+function MainPanel({ repos,
   repo, tr, onPushComplete, onPushLog, onShowHelp, logs,
   localPath, onLocalPathChange, inlineRepoQuery, onInlineRepoQueryChange,
   onSelectRepo, onDetectFolder, detectedRepoSource, detectingRepo,
 }: {
+  repos: Repo[];
   repo: Repo | null;
   tr: (k: string) => string;
   onPushComplete: (result: PushResult) => void;
@@ -1557,8 +1584,7 @@ function MainPanel({
 }) {
   const [commitMsg, setCommitMsg] = useState("");
   const [inlineRepoResults, setInlineRepoResults] = useState<Repo[]>([]);
-  const [inlineRepoLoading, setInlineRepoLoading] = useState(false);
-  const inlineRepoAbortRef = useRef<AbortController | null>(null);
+  const inlineRepoLoading = false;
   const [cleanBefore, setCleanBefore] = useState(true);
   const [uploadMode, setUploadMode] = useState<"update" | "replace">("update");
   const [keepFiles, setKeepFiles] = useState("");
@@ -1567,41 +1593,9 @@ function MainPanel({
   const [showConfirm, setShowConfirm] = useState(false);
 
   useEffect(() => {
-    const query = inlineRepoQuery.trim();
-    if (!query) {
-      inlineRepoAbortRef.current?.abort();
-      setInlineRepoResults([]);
-      setInlineRepoLoading(false);
-      return;
-    }
-    const timer = window.setTimeout(async () => {
-      inlineRepoAbortRef.current?.abort();
-      const controller = new AbortController();
-      inlineRepoAbortRef.current = controller;
-      setInlineRepoLoading(true);
-      try {
-        const result = await API.listRepos({
-          page: 1,
-          per_page: 20,
-          q: query,
-          sort: "updated",
-          direction: "desc",
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        setInlineRepoResults(result.repos || []);
-      } catch (error) {
-        if ((error as DOMException)?.name === "AbortError" || controller.signal.aborted) return;
-        console.error("Inline repository search failed:", error);
-        setInlineRepoResults([]);
-      } finally {
-        if (!controller.signal.aborted) {
-          setInlineRepoLoading(false);
-        }
-      }
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [inlineRepoQuery]);
+    const query = inlineRepoQuery.trim().toLowerCase();
+    setInlineRepoResults(query ? repos.filter(r => r.full_name.toLowerCase().includes(query)).slice(0, 20) : []);
+  }, [inlineRepoQuery, repos]);
   const [showForceConfirm, setShowForceConfirm] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
@@ -1705,23 +1699,31 @@ useEffect(() => {
       setReScan(true);
     }
 
+    let stale = false;
     const timer = setTimeout(async () => {
       try {
         setProgressFiles(0);
         setProgressCurrentFile("");
         const stats = await API.scanProject(path, keepList());
+        if (stale) return;
         setScanResult(stats);
         setScanError(null);
       } catch (e: any) {
+        if (stale) return;
         console.error("Scan failed:", e);
         setScanError(e.message || "Failed to analyze folder");
       } finally {
-        setScanLoading(false);
-        setReScan(false);
+        if (!stale) {
+          setScanLoading(false);
+          setReScan(false);
+        }
       }
     }, samePath ? 600 : 0);
 
-    return () => clearTimeout(timer);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
   }, [localPath, keepFiles, keepList]);
 
   useEffect(() => {
@@ -1928,285 +1930,15 @@ const executePush = async (force: boolean) => {
 
   if (!repo) {
     return (
-      <div style={{
-        flex: 1,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 28,
-        overflowY: "auto",
-      }}>
-        <div className="fade-in" style={{
-          width: "100%",
-          maxWidth: 520,
-          background: "var(--surface)",
-          border: "1px solid var(--border2)",
-          borderRadius: 14,
-          padding: 24,
-          boxShadow: "0 18px 44px rgba(0,0,0,0.35)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 16,
-        }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <div style={{
-              width: 40,
-              height: 40,
-              borderRadius: 10,
-              background: "rgba(77,124,254,0.12)",
-              border: "1px solid rgba(77,124,254,0.28)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}>
-              <Github size={19} color="var(--accent)" />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <h2 style={{ fontSize: 15, fontWeight: 700, color: "var(--text)", margin: 0 }}>
-                {tr("no_repo_selected")}
-              </h2>
-              <p style={{ fontSize: 11, color: "var(--text2)", margin: "3px 0 0 0", lineHeight: 1.4 }}>
-                {tf(tr, "select_or_search_repo", "Select or search for a repository to push your project")}
-              </p>
-            </div>
-          </div>
-
-          {localPath.trim() && (
-            <div style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              padding: "10px 12px",
-              borderRadius: 10,
-              background: "rgba(63, 174, 132, 0.08)",
-              border: "1px solid rgba(63, 174, 132, 0.25)",
-            }}>
-              <FolderOpen size={15} color="var(--accent3)" style={{ flexShrink: 0 }} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontSize: 9, fontWeight: 700, color: "var(--accent3)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                  {tf(tr, "detected_folder_label", "Selected folder")}
-                </div>
-                <div
-                  title={localPath}
-                  style={{
-                    fontSize: 11,
-                    color: "var(--text)",
-                    fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    marginTop: 2,
-                  }}
-                >
-                  {localPath}
-                </div>
-              </div>
-              {detectingRepo && (
-                <RefreshCw size={13} className="spinner" color="var(--accent)" style={{ flexShrink: 0 }} />
-              )}
-              <button
-                onClick={() => onLocalPathChange("")}
-                title={tr("clear_log")}
-                style={{
-                  background: "none",
-                  border: "none",
-                  color: "var(--text3)",
-                  cursor: "pointer",
-                  padding: 4,
-                  display: "flex",
-                  alignItems: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <X size={13} />
-              </button>
-            </div>
-          )}
-
-          <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-            <div style={{
-              flex: 1,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              background: "var(--surface2)",
-              border: "1px solid var(--border2)",
-              borderRadius: 9,
-              padding: "0 12px",
-            }}>
-              <Search size={14} color="var(--text3)" style={{ flexShrink: 0 }} />
-              <input
-                value={inlineRepoQuery}
-                onChange={event => onInlineRepoQueryChange(event.target.value)}
-                placeholder={tr("search_repos")}
-                style={{
-                  flex: 1,
-                  background: "none",
-                  border: "none",
-                  outline: "none",
-                  color: "var(--text)",
-                  fontFamily: "inherit",
-                  fontSize: 12,
-                  padding: "10px 0",
-                }}
-              />
-              {inlineRepoQuery && (
-                <button
-                  onClick={() => onInlineRepoQueryChange("")}
-                  style={{
-                    background: "none",
-                    border: "none",
-                    color: "var(--text3)",
-                    cursor: "pointer",
-                    padding: 2,
-                    display: "flex",
-                    alignItems: "center",
-                  }}
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-            <button
-              onClick={browsePath}
-              disabled={isBrowsing}
-              style={{
-                ...btnStyle("secondary"),
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                whiteSpace: "nowrap",
-                padding: "0 14px",
-              }}
-            >
-              <FolderOpen size={14} color="var(--accent)" />
-              {tf(tr, "browse_folder", "Browse Folder")}
-            </button>
-          </div>
-
-          {inlineRepoLoading && (
-            <div style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 8,
-              padding: "14px 0",
-              color: "var(--text2)",
-              fontSize: 11,
-            }}>
-              <RefreshCw size={12} className="spinner" color="var(--accent)" />
-              <span>{tr("loading_repos")}</span>
-            </div>
-          )}
-
-          {!inlineRepoLoading && inlineRepoQuery.trim() && inlineRepoResults.length === 0 && (
-            <div style={{
-              padding: "16px 12px",
-              textAlign: "center",
-              borderRadius: 9,
-              background: "var(--surface2)",
-              border: "1px dashed var(--border)",
-              fontSize: 11,
-              color: "var(--text2)",
-            }}>
-              {tr("no_search_results").replace("{query}", inlineRepoQuery.trim())}
-            </div>
-          )}
-
-          {!inlineRepoLoading && inlineRepoResults.length > 0 && (
-            <div style={{
-              maxHeight: 240,
-              overflowY: "auto",
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              paddingRight: 2,
-            }}>
-              {inlineRepoResults.map(result => (
-                <button
-                  key={result.id}
-                  className="inline-repo-card"
-                  onClick={() => onSelectRepo(result)}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    {result.private
-                      ? <Lock size={12} color="var(--yellow)" style={{ flexShrink: 0 }} />
-                      : <Globe size={12} color="var(--accent3)" style={{ flexShrink: 0 }} />
-                    }
-                    <span style={{
-                      fontSize: 12,
-                      fontWeight: 600,
-                      color: "var(--text)",
-                      flex: 1,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}>
-                      {result.full_name}
-                    </span>
-                    <span style={{
-                      fontSize: 9,
-                      fontWeight: 600,
-                      padding: "2px 6px",
-                      borderRadius: 4,
-                      background: result.private ? "rgba(217,164,65,0.12)" : "rgba(70,167,145,0.12)",
-                      color: result.private ? "var(--yellow)" : "var(--accent3)",
-                    }}>
-                      {result.private ? tr("private") : tr("public")}
-                    </span>
-                    <ArrowRight size={12} color="var(--text3)" />
-                  </div>
-                  {result.description && (
-                    <p style={{
-                      margin: 0,
-                      paddingLeft: 20,
-                      fontSize: 10.5,
-                      color: "var(--text2)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}>
-                      {result.description}
-                    </p>
-                  )}
-                  <div style={{ display: "flex", alignItems: "center", gap: 12, paddingLeft: 20, fontSize: 10, color: "var(--text3)" }}>
-                    {result.language && (
-                      <span style={{
-                        color: "var(--accent)",
-                        background: "rgba(77,124,254,0.1)",
-                        padding: "1px 6px",
-                        borderRadius: 4,
-                        fontWeight: 500,
-                      }}>
-                        {result.language}
-                      </span>
-                    )}
-                    <span style={{ display: "flex", alignItems: "center", gap: 3 }}>
-                      <Star size={10} />
-                      {result.stargazers_count}
-                    </span>
-                    <span style={{ display: "flex", alignItems: "center", gap: 3 }}>
-                      <Clock size={10} />
-                      {new Date(result.updated_at).toLocaleDateString()}
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {!inlineRepoQuery.trim() && (
-            <div style={{
-              fontSize: 11,
-              color: "var(--text3)",
-              textAlign: "center",
-              paddingTop: 2,
-            }}>
-              {tr("detect_hint")}
-            </div>
-          )}
-        </div>
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 14, padding: 24, textAlign: "center" }}>
+        <img src={appIcon} alt="" width={72} height={72} style={{ objectFit: "contain", opacity: 0.85 }} />
+        <div style={{ fontSize: 13, color: "var(--text2)" }}>{tr("select_repo")}</div>
+        {localPath && <div title={localPath} style={{ fontSize: 11, color: "var(--text3)", maxWidth: "80%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{localPath}</div>}
+        {detectingRepo && <RefreshCw size={14} className="spinner" color="var(--accent)" />}
+        <button onClick={browsePath} disabled={isBrowsing}
+          style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 14px", background: "var(--surface2)", color: "var(--text)", border: "1px solid var(--border2)", borderRadius: "var(--radius)", cursor: "pointer", fontSize: 11 }}>
+          <FolderOpen size={13} /> {tr("select_project")}
+        </button>
       </div>
     );
   }
@@ -3086,123 +2818,92 @@ const executePush = async (force: boolean) => {
        {showDuplicateConfirm && (
   <Modal onClose={() => setShowDuplicateConfirm(false)}>
     <div style={{ textAlign: "center", padding: "8px 0" }}>
-      
+
       <div style={{
-        background: "linear-gradient(135deg, rgba(63,174,132,0.1) 0%, rgba(77,124,254,0.05) 100%)",
-        border: "1px solid rgba(63,174,132,0.3)",
-        borderRadius: "var(--radius-lg)",
-        padding: "20px",
-        marginBottom: 24,
-        textAlign: "center",
+        width: 44,
+        height: 44,
+        margin: "0 auto 14px",
+        borderRadius: "50%",
+        background: "rgba(63,174,132,0.15)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
       }}>
-        <div style={{
-          width: 48,
-          height: 48,
-          borderRadius: "50%",
-          background: "rgba(63,174,132,0.15)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          margin: "0 auto 12px",
-        }}>
-          <Check size={24} color="var(--green)" strokeWidth={2.5} />
-        </div>
-        <p style={{
-          fontSize: 14,
-          fontWeight: 700,
-          color: "var(--green)",
-          marginBottom: 8,
-        }}>
-          {tr("push_success")}
-        </p>
-        <p style={{
-          fontSize: 12,
-          color: "var(--text2)",
-          marginBottom: 16,
-        }}>
-          {tr("push_success_message")}
-        </p>
-        <div style={{
-          padding: "10px 16px",
-          background: "rgba(77,124,254,0.12)",
-          borderRadius: "var(--radius)",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 10,
-        }}>
-          <Github size={16} color="var(--accent)" />
-          <a
-            href={repo?.html_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              color: "var(--accent)",
-              textDecoration: "none",
-              fontSize: 12,
-              fontWeight: 500,
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.textDecoration = "underline";
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.textDecoration = "none";
-            }}
-          >
-            {repo?.full_name}
-          </a>
-        </div>
+        <Check size={22} color="var(--green)" strokeWidth={2.5} />
       </div>
-      
+
+      <h3 style={{
+        fontSize: 15,
+        fontWeight: 700,
+        color: "var(--text)",
+        marginBottom: 6,
+      }}>
+        {tr("push_success")}
+      </h3>
+
+      <p style={{
+        fontSize: 11,
+        color: "var(--text2)",
+        marginBottom: 18,
+        lineHeight: 1.4,
+      }}>
+        {tr("push_success_message")}
+      </p>
+
       {pushResult && (
         <div style={{
-          background: "var(--surface2)", 
-          borderRadius: "var(--radius-lg)", 
-          padding: "14px 16px",
-          marginBottom: 24, 
-          fontSize: 12, 
-          textAlign: "left",
-          border: "1px solid var(--border)"
+          display: "flex",
+          justifyContent: "center",
+          gap: 18,
+          marginBottom: 20,
+          padding: "10px 0",
+          borderTop: "1px solid var(--border)",
+          borderBottom: "1px solid var(--border)",
         }}>
-          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-            <span style={{ color: "var(--text3)" }}>Files pushed:</span>
-            <span style={{ color: "var(--accent)", fontWeight: 600 }}>{pushResult.files_pushed}</span>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>
+              {pushResult.files_pushed}
+            </div>
+            <div style={{ fontSize: 9, color: "var(--text3)" }}>
+              {tr("files")}
+            </div>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10 }}>
-            <span style={{ color: "var(--text3)" }}>Files cleaned:</span>
-            <span style={{ color: "var(--green)", fontWeight: 600 }}>{pushResult.files_cleaned}</span>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>
+              {pushResult.files_cleaned}
+            </div>
+            <div style={{ fontSize: 9, color: "var(--text3)" }}>
+              {tr("files_cleaned").split(" ")[0]}
+            </div>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "var(--text3)" }}>Size saved:</span>
-            <span style={{ color: "var(--green)", fontWeight: 600 }}>{(pushResult.total_size_mb - pushResult.clean_size_mb)} MB</span>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>
+              {pushResult.total_size_mb - pushResult.clean_size_mb} MB
+            </div>
+            <div style={{ fontSize: 9, color: "var(--text3)" }}>
+              Saved
+            </div>
           </div>
         </div>
       )}
-      
-      <div style={{ display: "flex", gap: 12 }}>
+
+      <div style={{ display: "flex", gap: 10 }}>
         <button
-         onClick={() => {
-          console.log("Opening URL:", repo?.html_url);
-         if (repo?.html_url) {
-         shellOpen(repo.html_url);
-              } else {
-                 notify("Error", "Repository URL not found");
-             }
+          onClick={() => {
+            if (repo?.html_url) {
+              shellOpen(repo.html_url);
+            } else {
+              notify("Error", "Repository URL not found");
+            }
           }}
-          style={{ 
-            ...btnStyle("primary"), 
-            flex: 1, 
-            padding: "12px 0",
-            background: "var(--accent)",
-            borderColor: "var(--accent)",
-            fontSize: 13,
-            fontWeight: 600,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
+          style={{
+            ...btnStyle("secondary"),
+            flex: 1,
+            padding: "10px 0",
+            fontSize: 12,
           }}
         >
-          <Github size={16} /> {tr("open_repo_github")}
+          <Github size={13} /> {tr("open_repo_github")}
         </button>
         <button
           onClick={() => {
@@ -3210,23 +2911,17 @@ const executePush = async (force: boolean) => {
             setIsRePush(true);
             executePush(false);
           }}
-          style={{ 
-            ...btnStyle("primary"), 
-            flex: 1, 
-            padding: "12px 0", 
-            background: "var(--green)", 
-            borderColor: "var(--green)",
-            fontSize: 13,
-            fontWeight: 600,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
+          style={{
+            ...btnStyle("primary"),
+            flex: 1,
+            padding: "10px 0",
+            fontSize: 12,
           }}
         >
-          <Upload size={16} /> {tr("push_again")}
+          <Upload size={13} /> {tr("push_again")}
         </button>
       </div>
+
     </div>
   </Modal>
 )}
@@ -3855,7 +3550,7 @@ function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => st
               ))}
 
               <button
-                onClick={() => shellOpen("https://github.com/Lidprex/Lidpush/blob/2.1.0/CHANGELOG.md")}
+                onClick={() => shellOpen("https://github.com/Lidprex/Lidpush/blob/2.2.0/CHANGELOG.md")}
                 style={{
                   width: "100%",
                   padding: "11px 14px",
@@ -3886,7 +3581,7 @@ function HelpModal({ onClose, tr }: { onClose: () => void; tr: (k: string) => st
               <div style={{ textAlign: "center" }}>
                 <h3 style={{ margin: 0, fontSize: 16, color: "var(--text)" }}>LidPush</h3>
                 <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--text2)" }}>
-                  {tr("app_version")} 2.1.0
+                  {tr("app_version")} 2.2.0
                 </p>
               </div>
               <p style={{ margin: 0, fontSize: 10.5, color: "var(--text2)", lineHeight: 1.5, textAlign: "center" }}>
@@ -4104,6 +3799,11 @@ function WorkspaceSelectScreen({
 }
 
 
+const repoApi = {
+  list: (params: any) => API.listRepos(params),
+  get: (fullName: string) => API.getRepo(fullName),
+};
+
 export default function App() {
   const [lang, setLang] = useState<Lang>("en");
   const tr = (k: string) => t(lang, k);
@@ -4122,12 +3822,7 @@ export default function App() {
   const [showAllAccounts, setShowAllAccounts] = useState(false);
   const [restrictedRepo, setRestrictedRepo] = useState<string | null>(null);
 
-  const [repos, setRepos] = useState<Repo[]>([]);
-  const [reposLoading, setReposLoading] = useState(false);
   const [selectedRepo, setSelectedRepo] = useState<Repo | null>(null);
-  const [repoPage, setRepoPage] = useState(1);
-  const [hasMoreRepos, setHasMoreRepos] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [repoSearch, setRepoSearch] = useState("");
   const [inlineRepoQuery, setInlineRepoQuery] = useState("");
   const [localPath, setLocalPath] = useState("");
@@ -4141,8 +3836,6 @@ export default function App() {
   selectedRepoRef.current = selectedRepo;
   authedRef.current = authed;
   restrictedRepoRef.current = restrictedRepo;
-  const repoSearchAbortRef = useRef<AbortController | null>(null);
-  const repoSearchCacheRef = useRef<Map<string, { repos: Repo[]; expiresAt: number }>>(new Map());
   const [logPanelVisible, setLogPanelVisible] = useState(
     () => localStorage.getItem("lidpush.logPanelVisible") !== "false"
   );
@@ -4152,6 +3845,45 @@ export default function App() {
 
   const [logs, setLogs] = useState<string[]>([]);
   const [history, setHistory] = useState<PushRecord[]>([]);
+
+  const { repos, loading: reposLoading, loadingMore, reload: reloadRepos } = useRepos<Repo>(repoApi, {
+    workspace: authed ? currentWorkspace : null,
+    account: user?.login,
+    restrictedRepo,
+    visibility: visibilityFilter,
+    source: sourceFilter,
+    search: repoSearch,
+  });
+
+  useEffect(() => {
+    if (restrictedRepo && repos[0]) setSelectedRepo(repos[0]);
+  }, [restrictedRepo, repos]);
+
+  const goHome = () => {
+    setUnmatched([]);
+    detectionSeqRef.current += 1;
+    setSelectedRepo(null);
+    setLocalPath("");
+    setRepoSearch("");
+    setInlineRepoQuery("");
+    setDetectedRepoSource("");
+    setDetectingRepo(false);
+  };
+
+  const [unmatched, setUnmatched] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (selectedRepo || unmatched.length === 0) return;
+    const normalize = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    for (const wanted of unmatched.map(normalize).filter(Boolean)) {
+      const matches = repos.filter(r => normalize(r.full_name.split("/")[1]) === wanted);
+      if (matches.length === 1) {
+        setSelectedRepo(matches[0]);
+        setUnmatched([]);
+        return;
+      }
+    }
+  }, [repos, unmatched, selectedRepo]);
 
   const addLog = (msg: string) =>
     setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
@@ -4245,6 +3977,7 @@ export default function App() {
     const trimmed = path.trim();
     if (!trimmed || restrictedRepoRef.current) return;
     const seq = ++detectionSeqRef.current;
+    setUnmatched([]);
     setDetectingRepo(true);
     try {
       const result = await invoke<RepoDetectionResult | null>("detect_repo_for_path", { path: trimmed });
@@ -4256,13 +3989,14 @@ export default function App() {
         setDetectedRepoSource(result.candidate.source);
         setRepoSearch(result.candidate.full_name);
         setInlineRepoQuery(result.candidate.full_name);
-      } else if (result?.suggested_query) {
+      } else {
         setDetectedRepoSource("");
-        setInlineRepoQuery(result.suggested_query);
-        setRepoSearch(result.suggested_query);
+        const folder = trimmed.split(/[\\/]/).filter(Boolean).pop() ?? "";
+        setUnmatched([result?.suggested_query ?? "", folder]);
       }
     } catch (error) {
       console.error("Failed to auto-detect repository:", error);
+      if (seq === detectionSeqRef.current) setUnmatched([trimmed.split(/[\\/]/).filter(Boolean).pop() ?? ""]);
     } finally {
       if (seq === detectionSeqRef.current) {
         setDetectingRepo(false);
@@ -4368,213 +4102,12 @@ export default function App() {
     return () => { unlisten?.(); };
   }, []);
 
-  const loadRepos = useCallback(async (page: number, reset: boolean = false, query: string = "") => {
-    if (!currentWorkspace) return;
-    if (restrictedRepo) return;
-    repoSearchAbortRef.current?.abort();
-    const controller = new AbortController();
-    repoSearchAbortRef.current = controller;
-    if (page === 1) {
-      setReposLoading(true);
-    } else {
-      setLoadingMore(true);
-    }
-    
-    try {
-      const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
-      const visibility = visibilityFilter !== "all" ? visibilityFilter : undefined;
-      const affiliation = currentWorkspace.type === "personal" 
-        ? (sourceFilter === "owner" ? "owner" : sourceFilter === "contributor" ? "collaborator,organization_member" : undefined)
-        : undefined;
-
-      const res = await API.listRepos({
-        org,
-        type: currentWorkspace.type === "org" ? "member" : undefined,
-        page,
-        per_page: 100,
-        visibility,
-        affiliation,
-        q: query || undefined,
-        sort: "updated",
-        direction: "desc",
-        signal: controller.signal,
-      });
-
-      const fetched = res.repos || [];
-      if (reset || page === 1) {
-        setRepos(fetched);
-      } else {
-        setRepos(prev => {
-          const existingIds = new Set(prev.map(r => r.id));
-          const newRepos = fetched.filter(r => !existingIds.has(r.id));
-          return [...prev, ...newRepos];
-        });
-      }
-      setHasMoreRepos(fetched.length >= 100);
-      setRepoPage(page);
-    } catch (e) {
-      console.error("Failed to load repos:", e);
-      setHasMoreRepos(false);
-    } finally {
-      setReposLoading(false);
-      setLoadingMore(false);
-    }
-  }, [currentWorkspace, restrictedRepo, visibilityFilter, sourceFilter]);
-
-  const loadAllRepos = useCallback(async () => {
-    if (!currentWorkspace) return;
-
-    if (restrictedRepo) {
-      setReposLoading(true);
-      try {
-        const repo = await API.getRepo(restrictedRepo);
-        setRepos([repo]);
-        setSelectedRepo(repo);
-        setRepoPage(1);
-        setHasMoreRepos(false);
-      } catch (e) {
-        console.error("Failed to load the selected repository:", e);
-        setRepos([]);
-        setSelectedRepo(null);
-        setHasMoreRepos(false);
-      } finally {
-        setReposLoading(false);
-      }
-      return;
-    }
-
-    if (!repoSearch.trim()) {
-      setReposLoading(true);
-      setLoadingMore(false);
-      const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
-      const visibility = visibilityFilter !== "all" ? visibilityFilter : undefined;
-      const affiliation = currentWorkspace.type === "personal"
-        ? (sourceFilter === "owner" ? "owner" : sourceFilter === "contributor" ? "collaborator,organization_member" : undefined)
-        : undefined;
-      const allRepos: Repo[] = [];
-      try {
-        for (let page = 1; page <= 2; page += 1) {
-          const res = await API.listRepos({
-            org,
-            type: currentWorkspace.type === "org" ? "member" : undefined,
-            page,
-            per_page: 100,
-            visibility,
-            affiliation,
-            sort: "updated",
-            direction: "desc",
-          });
-          const fetched = res.repos || [];
-          if (fetched.length === 0) break;
-          const existingIds = new Set(allRepos.map(repo => repo.id));
-          const newRepos = fetched.filter(repo => !existingIds.has(repo.id));
-          if (newRepos.length === 0) break;
-          allRepos.push(...newRepos);
-        }
-        setRepos(allRepos);
-        setRepoPage(allRepos.length >= 100 ? 2 : 1);
-        setHasMoreRepos(allRepos.length >= 200);
-      } catch (e) {
-        console.error("Failed to load repos:", e);
-        setRepos([]);
-        setHasMoreRepos(false);
-      } finally {
-        setReposLoading(false);
-      }
-      return;
-    }
-
-    setReposLoading(true);
-    setLoadingMore(false);
-    const org = currentWorkspace.type === "org" ? currentWorkspace.login : undefined;
-    const cacheKey = JSON.stringify({
-      workspace: currentWorkspace,
-      visibilityFilter,
-      sourceFilter,
-      query: repoSearch.trim(),
-    });
-    const cached = repoSearchCacheRef.current.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      setRepos(cached.repos);
-      setRepoPage(cached.repos.length >= 100 ? 2 : 1);
-      setHasMoreRepos(cached.repos.length >= 200);
-      setReposLoading(false);
-      return;
-    }
-
-    repoSearchAbortRef.current?.abort();
-    const controller = new AbortController();
-    repoSearchAbortRef.current = controller;
-    try {
-      const params = {
-        org,
-        type: currentWorkspace.type === "org" ? "member" : undefined,
-        visibility: visibilityFilter !== "all" ? visibilityFilter : undefined,
-        affiliation: currentWorkspace.type === "personal"
-          ? (sourceFilter === "owner"
-              ? "owner"
-              : sourceFilter === "contributor"
-                ? "collaborator,organization_member"
-                : undefined)
-          : undefined,
-        page: 1,
-        per_page: 100,
-        q: repoSearch.trim(),
-        sort: "updated",
-        direction: "desc",
-        signal: controller.signal,
-      };
-      const first = await API.listRepos(params);
-      if (controller.signal.aborted) return;
-      let results = first.repos || [];
-      if (results.length >= 100) {
-        const second = await API.listRepos({ ...params, page: 2 });
-        if (controller.signal.aborted) return;
-        const seen = new Set(results.map(repo => repo.id));
-        results = [...results, ...(second.repos || []).filter(repo => !seen.has(repo.id))];
-      }
-      repoSearchCacheRef.current.set(cacheKey, {
-        repos: results,
-        expiresAt: Date.now() + 30_000,
-      });
-      setRepos(results);
-      setRepoPage(results.length >= 100 ? 2 : 1);
-      setHasMoreRepos(results.length >= 200);
-    } catch (e) {
-      if ((e as DOMException)?.name !== "AbortError") {
-        console.error("Failed to search repos:", e);
-        setRepos([]);
-        setHasMoreRepos(false);
-      }
-    } finally {
-      if (!controller.signal.aborted) setReposLoading(false);
-    }
-  }, [currentWorkspace, restrictedRepo, repoSearch, loadRepos, visibilityFilter, sourceFilter]);
-
-  useEffect(() => {
-    repoSearchAbortRef.current?.abort();
-    repoSearchCacheRef.current.clear();
-  }, [currentWorkspace, visibilityFilter, sourceFilter]);
-
-  useEffect(() => {
-    if (!authed || !currentWorkspace) return;
-    const timer = window.setTimeout(() => {
-      loadAllRepos();
-    }, repoSearch ? 250 : 0);
-    return () => {
-      window.clearTimeout(timer);
-      repoSearchAbortRef.current?.abort();
-    };
-  }, [authed, currentWorkspace, visibilityFilter, sourceFilter, repoSearch, loadAllRepos]);
-
   useEffect(() => {
     if (!authed) return;
     loadHistory();
   }, [authed, loadHistory]);
 
   const handleAuth = (loggedInUser?: GitHubUser | null, repoName?: string | null) => {
-    repoSearchAbortRef.current?.abort();
-    repoSearchCacheRef.current.clear();
     if (loggedInUser) {
       checkWorkspaceFlow(loggedInUser, repoName);
     } else {
@@ -4589,8 +4122,6 @@ export default function App() {
   const handleLogout = async () => {
     await API.logout();
     await invoke("set_tray_auth_state", { authState: "signed-out" }).catch(() => {});
-    repoSearchAbortRef.current?.abort();
-    repoSearchCacheRef.current.clear();
     
     localStorage.clear();
     sessionStorage.clear();
@@ -4609,7 +4140,6 @@ export default function App() {
     
     setUser(null);
     setAuthed(false);
-    setRepos([]);
     setSelectedRepo(null);
     setLocalPath("");
     setRepoSearch("");
@@ -4630,15 +4160,13 @@ export default function App() {
 
   const handlePushComplete = (result: PushResult) => {
     if (result.success) {
-      repoSearchCacheRef.current.clear();
-      repoSearchAbortRef.current?.abort();
       addLog(`[OK] ${tr("push_success")} - ${result.files_pushed} files, commit ${result.commit_sha?.slice(0, 7)}`);
       if (result.files_cleaned > 0) addLog(`  Cleaned ${result.files_cleaned} junk files`);
       if (result.secrets_blocked > 0) addLog(`  Warning: ${result.secrets_blocked} secret(s) detected - review your files`);
       notify(`LidPush - ${tr("push_success")}`, `${result.files_pushed} files pushed to GitHub`);
       loadHistory();
       window.setTimeout(() => {
-        void loadAllRepos();
+        void reloadRepos();
       }, 250);
     } else if (result.error && !isForcePushError(result.error)) {
       addLog(`[ERROR] ${tr("push_failed")}: ${result.error}`);
@@ -4657,7 +4185,7 @@ export default function App() {
 
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "var(--bg)" }}>
-      <Titlebar lang={lang} onLangChange={setLang} user={user} onLogout={handleLogout} t={tr} onShowHelp={() => setShowHelp(true)} />
+      <Titlebar lang={lang} onLangChange={setLang} user={user} onLogout={handleLogout} t={tr} onShowHelp={() => setShowHelp(true)} onHome={goHome} />
 
       {showHelp && (
         <HelpModal onClose={() => setShowHelp(false)} tr={tr} />
@@ -4707,14 +4235,15 @@ export default function App() {
             setVisibilityFilter={setVisibilityFilter}
             sourceFilter={sourceFilter}
             setSourceFilter={setSourceFilter}
-            repoPage={repoPage}
-            hasMoreRepos={hasMoreRepos}
+            repoPage={1}
+            hasMoreRepos={false}
             loadingMore={loadingMore}
-            onLoadMore={() => loadRepos(repoPage + 1, false, repoSearch)}
+            onLoadMore={() => {}}
             searchQuery={repoSearch}
             onSearchChange={setRepoSearch}
           />
           <MainPanel
+            repos={repos}
             repo={selectedRepo}
             tr={tr}
             onPushComplete={handlePushComplete}

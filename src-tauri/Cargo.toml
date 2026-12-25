@@ -1,6 +1,6 @@
 [package]
 name = "lidpush"
-version = "2.1.0"
+version = "2.2.0"
 description = "LidPush — Smart GitHub Sync by Lidprex Labs"
 authors = ["Lidprex Labs"]
 edition = "2021"
@@ -68,3 +68,6 @@ panic = "abort"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+openssl = { version = "0.10.83", features = ["vendored"] }

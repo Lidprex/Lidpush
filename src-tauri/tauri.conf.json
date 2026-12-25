@@ -1,6 +1,6 @@
 {
   "productName": "LidPush",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "identifier": "com.lidprex.lidpush",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -55,4 +55,4 @@
       }
     }
   }
-}
+}

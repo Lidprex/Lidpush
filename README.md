@@ -9,7 +9,7 @@ You choose a folder and a repository; LidPush works on a temporary copy, strips
 dependencies, build output and common secret patterns, then commits the clean
 tree with git2. Your original folder is never rewritten.
 
-**v2.1.0** — Apache-2.0 — built by [Lidprex](https://lidprex.onrender.com).
+**v2.2.0** — Apache-2.0 — built by [Lidprex](https://lidprex.onrender.com).
 
 ---
 
@@ -31,6 +31,8 @@ Two push modes:
   stay there.
 - **Replace** — builds a fresh root commit and force-pushes the clean tree.
   Use it only when you want the remote branch to mirror your local folder.
+
+New in 2.2.0: the full repository list with instant search, clean account switching, a Home button and right-click scanning from files.
 
 New in 2.1.0: automatic Windows Explorer right-click integration (with the app icon and uninstall cleanup), smart repository detection across project manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`), `README.md`, and `.git/config` with inline search fallback, no startup sign-in screen flash, a dynamic state-aware system tray menu, scoped fast repository search across OAuth and PAT modes, SHA-1/SHA-256 `git2` remote support, hardened Windows Credential Manager token storage (with legacy `session.dat` removal), a smooth animated collapsible Activity Log rail, and Updates/Changelog & Lidprex links inside the Help & About dialog.
 
@@ -70,11 +72,14 @@ LidPush does not claim that every local artifact is encrypted; the model is inte
 ```text
 src/
   App.tsx                 UI, state and push previews
+  useRepos.ts             Repository loading and local search
   lib/api.ts              Typed client for the local Axum API
   i18n/index.ts           Translations (en, ar, ru, hi, zh)
 
 src-tauri/src/
   main.rs                 Tauri startup, tray, ports, deep links
+  paths.rs                Folder path normalisation
+  context_menu.rs         Windows Explorer right-click entries
   server.rs               Local routes and shared AppState
   auth.rs                 Auth module facade
   auth/                   OAuth, PAT, status, logout, callback pages
@@ -118,7 +123,7 @@ The token is stored in Windows Credential Manager. Legacy local session-file tok
 ## Pushing a project
 
 1. Pick a local folder and a repository (or launch LidPush from Windows Explorer for a folder).
-2. LidPush automatically attempts smart repository detection from `README.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`, and `.git/config`; if no match is confirmed, you can search inline right in the main view.
+2. LidPush automatically attempts smart repository detection from `README.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `composer.json`, and `.git/config`, then by folder name; otherwise choose a repository from the list.
 3. The app requests a one-time push credential and branch facts from the hosted API.
 4. Files are copied into a temporary directory and cleaned there.
 5. A preview reports skipped folders, clean size, LOC and secret matches.
@@ -133,9 +138,10 @@ until a page is empty or repeated; **Show more accounts** reveals the rest.
 Organization repositories are requested with `type=member`, so private member
 repositories are included alongside public ones.
 
-The search box sends its text as `q` to `/github/repos`, which queries GitHub's
-repository search scoped to your account or the selected organization. Results
-are filtered by repository name and full name and refresh as you type, with debounce and cache invalidation after relevant account/push changes. This keeps newly created repositories visible without repeated "Load more" clicks. If a backend ignores `q`, the app detects the unchanged list and filters the full set locally.
+The app loads every page of the selected workspace once, shows the first page
+right away, and searches that list in memory. Switching the account, workspace or
+a filter cancels the previous request and starts from an empty list. The **Home**
+button clears the selected repository and folder.
 
 ### Cleanup rules
 
@@ -178,11 +184,11 @@ service it calls for coordination is the LidPush API at
 
 ## Windows Explorer integration
 
-On Windows, Explorer integration is enabled automatically with the LidPush app icon and top placement for folders and folder backgrounds:
+On Windows, Explorer integration is enabled automatically with the LidPush app icon for folders, folder backgrounds and files:
 
-- **LidPush — Scan & Push this folder**
+- **LidPush — Scan this project**
 
-The action launches LidPush with the selected folder path, validates it, runs smart repository detection across `README.md`, project manifests, and `.git/config`, and opens the push workflow (or falls back to inline repository search if no repository matches). The registry entries are cleaned up automatically on uninstall.
+Choosing a file opens the folder that contains it. LidPush then tries to match the folder to a repository. On Windows 11 the entry appears under **Show more options**. The registry entries are cleaned up on uninstall.
 
 You can also view release **Updates / Changelog** and **Lidprex** links anytime inside the **Help & About** dialog.
 
@@ -215,6 +221,14 @@ variables can override the defaults:
 
 Older releases stay available as Git tags and GitHub releases. Nothing here is
 rewritten, so you can always compare or check out an earlier build.
+
+### v2.2.0
+
+A reliability and speed update.
+
+- **Added:** Home button and right-click scanning from files.
+- **Fixed:** repositories from a previous account staying visible, the list stopping at 200 repositories, slow requests overwriting search results, the `\\?\` prefix in folder paths, and private emails missing on token sign-in (needs the `user:email` scope).
+- **Performance:** instant repository search and fewer progress updates while scanning large folders.
 
 ### v2.1.0
 
@@ -270,4 +284,4 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and
 Apache-2.0 © 2026 Lidprex. See [LICENSE.txt](LICENSE.txt).
 
 If LidPush saves you time, you can support the hosting costs through
-[Buy Me a Coffee](https://buymeacoffee.com/lidprex).
+[Buy Me a Coffee](https://buymeacoffee.com/lidprex).

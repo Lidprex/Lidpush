@@ -1,10 +1,12 @@
 const SHELL_KEY: &str = r"Software\Classes\Directory\shell\LidPush.Scan";
 const BACKGROUND_SHELL_KEY: &str =
     r"Software\Classes\Directory\Background\shell\LidPush.Scan";
-const MENU_LABEL: &str = "LidPush — Scan & Push this folder";
+const MENU_LABEL: &str = "LidPush — Scan this project";
 
-fn shell_keys() -> [&'static str; 2] {
-    [SHELL_KEY, BACKGROUND_SHELL_KEY]
+const FILE_SHELL_KEY: &str = r"Software\Classes\*\shell\LidPush.Scan";
+
+fn shell_keys() -> [&'static str; 3] {
+    [SHELL_KEY, BACKGROUND_SHELL_KEY, FILE_SHELL_KEY]
 }
 
 fn normalized_exe_path(exe: &std::path::Path) -> String {

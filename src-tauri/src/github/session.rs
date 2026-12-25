@@ -134,13 +134,37 @@ pub async fn get_github_user(token: &str) -> Result<GitHubUser, String> {
         .await
         .map_err(|e| redact(&format!("Invalid GitHub response: {}", e)))?;
 
+    let email = match value["email"].as_str() {
+        Some(public) => Some(public.to_string()),
+        None => primary_email(token).await,
+    };
+
     Ok(GitHubUser {
         id: value["id"].as_i64().unwrap_or(0),
         login: value["login"].as_str().unwrap_or("").to_string(),
         name: value["name"].as_str().map(String::from),
         avatar_url: value["avatar_url"].as_str().unwrap_or("").to_string(),
-        email: value["email"].as_str().map(String::from),
+        email,
     })
+}
+
+/// `/user` hides private emails. Needs the `user:email` scope.
+async fn primary_email(token: &str) -> Option<String> {
+    let response = http_client()
+        .get("https://api.github.com/user/emails")
+        .bearer_auth(token)
+        .header(reqwest::header::USER_AGENT, "LidPush")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let emails: Vec<serde_json::Value> = response.json().await.ok()?;
+    emails
+        .iter()
+        .find(|e| e["primary"] == true && e["verified"] == true)
+        .and_then(|e| e["email"].as_str())
+        .map(String::from)
 }
 
 pub async fn validate_github_repo(token: &str, repo: &str) -> Result<String, String> {
