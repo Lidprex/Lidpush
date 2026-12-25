@@ -7,6 +7,19 @@
 
 export const changelog: ChangelogEntry[] = [
   {
+    version: "2.2.0",
+    date: "2026-12-25",
+    title: "Reliable push, faster repository list and a new success screen",
+    highlights: [
+      "Push works with projects that contain Git worktrees.",
+      "All repositories are searchable, shown 50 at a time.",
+      "Switching accounts no longer shows old repositories.",
+      "New Home button and right-click scanning for files.",
+      "Redesigned, more colorful push complete popup.",
+      "Cleaner folder paths and smoother scanning of large folders.",
+    ],
+  },
+    {
     version: "2.1.0",
     date: "2026-12-14",
     title: "Smarter detection, hardened security, and smoother UX",
