@@ -2,6 +2,29 @@
 
 All notable public releases of LidPush are documented in this file.
 
+## [2.2.0] - 2026-12-25
+
+### Added
+- Home button that clears the selected repository and folder.
+- "Scan this project" also appears when right-clicking a file (under "Show more options" on Windows 11).
+- Builds for Windows, Linux and macOS through GitHub Actions (Linux and macOS are experimental).
+
+### Changed
+- Redesigned, more colorful "push complete" popup.
+- Cleaner start screen with the logo, "Select Repository" and the folder button.
+- The repository list shows 50 at a time and loads more on scroll.
+- A selected folder is matched to a repository by a GitHub link in its files, then by its name.
+
+### Fixed
+- Push no longer fails on projects that contain Git worktrees (for example `.kilo/worktrees`).
+- Repositories from a previous account no longer appear after switching accounts.
+- All repositories are available, not only the first 200.
+- Repository search is instant and no longer overwritten by slower requests.
+- Folder paths no longer show the Windows `\\?\` prefix.
+- Token sign-in reads a private primary email (requires the `user:email` scope).
+- Results of an outdated folder scan are ignored.
+- macOS Intel build no longer fails on OpenSSL.
+
 ## [2.1.0] - 2026-12-14
 
 ### Added
