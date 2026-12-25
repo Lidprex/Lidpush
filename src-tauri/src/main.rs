@@ -16,6 +16,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod paths;
 mod auth;
 mod cleaner;
 mod context_menu;
@@ -251,7 +252,7 @@ fn take_pending_scan_path(state: tauri::State<'_, PendingScanPath>) -> Option<St
 fn scan_path_from_args(args: &[String]) -> Option<String> {
     let index = args.iter().position(|arg| arg == "--scan-path")?;
     let path = args.get(index + 1)?.trim().trim_matches('"');
-    std::fs::canonicalize(path).ok()?.to_str().map(|value| value.to_string())
+    paths::display_path(path)
 }
 
 #[tauri::command]
@@ -283,9 +284,7 @@ fn process_deep_link(app: &tauri::AppHandle, backend_url: &str, url: &url::Url) 
         {
             let trimmed = path.trim_matches('"').trim();
             if !trimmed.is_empty() {
-                let normalized = std::fs::canonicalize(trimmed)
-                    .ok()
-                    .and_then(|canonical| canonical.to_str().map(str::to_string))
+                let normalized = paths::display_path(trimmed)
                     .unwrap_or_else(|| trimmed.to_string());
                 store_and_emit_scan_path(app, normalized);
             }
